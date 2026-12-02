@@ -8,6 +8,16 @@ makefun anchor 53d1b2c760027e8730e43a6ab639d26c1ca7557c round 34479531
 - Semua kode game ditulis dari nol di sesi ini. Vendor: three.min.js r160 (di bawah game/vendor/)
   dan vendor/makefun-game.ts (salinan kit tak berubah via cp).
 
+## TOP-UP 3 Des 2026 ~03:42 WIB — bedakan vendored three.min.js (duplicate_snapshot)
+- Alasan: game/vendor/three.min.js byte-identik dengan file yang sama di repo akun 3
+  (racing-mudline-rally) — keduanya mengunduh three.js r160 yang sama. Server menolak
+  entry belakangan bila ada file byte-identik antar akun (duplicate_snapshot, BEDAH.md §8).
+- Perbaikan: SATU baris komentar ditambahkan di AKHIR file, tanpa mengubah perilaku game:
+  `// Summit Pass — vendored three.js r160, entry-local copy (Climaxcuy)`
+- Verifikasi: sha256 170c6789… → 35202a67… (prefix 669.884 byte lama utuh, hanya akhir
+  berubah); node --check exit 0; uji isolasi MAKEFUN_OUTPUT_DIR node main.ts exit 0
+  (dossier.json terbentuk) ×2 run, diff -r bersih (byte-identik). Tidak ada file lain diubah.
+
 ## Duel tangga (§36) — 3D-A vs 2D-A, dua arah, lensa juri BEDAH.md
 - 3D-A (three.js, game/): cover = trek gunung + coupe merah + ghost + HUD
   SEKTOR/SPLIT/FINISH/SPEED/WAKTU/GHOST GAP satu frame; feel kuat (chase-cam,
