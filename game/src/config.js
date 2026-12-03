@@ -1,76 +1,55 @@
-// Summit Pass — config: every tunable number for the mountain time trial.
-// One job per file (judge criterion 5): this file only holds constants and the
-// track definition. No code here reads the network or the clock at import time.
+// config.js — Summit Pass: single source of truth for tuning.
+// One job: constants only. No DOM, no three.js, no game state.
+(function (global) {
+  'use strict';
 
-export const GAME_TITLE = 'Summit Pass — Mountain Time Trial';
-
-// Track: a point-to-point mountain pass, valley floor to summit gate.
-// Control points are [x, z, elevation]; six hairpins zig-zag up the slope.
-export const TRACK_POINTS = [
-  [0, 0, 0],
-  [55, -18, 5],
-  [108, -34, 12],
-  [88, -72, 20],
-  [28, -86, 28],
-  [58, -124, 38],
-  [118, -136, 47],
-  [92, -172, 56],
-  [32, -184, 65],
-  [66, -222, 75],
-  [126, -234, 84],
-  [98, -272, 93],
-  [40, -284, 102],
-  [78, -322, 112],
-];
-
-export const ROAD_HALF_WIDTH = 5.5; // metres, asphalt edge to edge
-export const SHOULDER = 2.5; // gravel strip before the drop
-export const SECTOR_COUNT = 3;
-
-// Car tuning: arcade, but braking early into a hairpin is what wins time.
-export const CAR = {
-  maxSpeed: 46, // m/s, flat-out on a straight (~166 km/h)
-  accel: 14, // m/s^2 at full throttle
-  brake: 30, // m/s^2
-  drag: 0.22, // quadratic-ish drag coefficient
-  steerRate: 2.4, // lateral metres per second at full lock
-  gripOffRoad: 0.45, // speed multiplier once past the shoulder
-  lateralPush: 9.0, // centrifugal push in corners, scaled by curvature
-};
-
-// Ghost: the player's own best lap, replayed as a pale car ahead/behind.
-// Its pace is a fixed speed profile so the gap readout is deterministic.
-export const GHOST = {
-  colour: 0x9fd8ff,
-  opacity: 0.55,
-  pace: 0.94, // fraction of the autopilot's cornering speed
-};
-
-// Deterministic pseudo-random generator (mulberry32) for scenery.
-// Scenery is placed from the seed only, never from Math.random at runtime,
-// so every screenshot and every run shows the same mountain.
-export function seededRandom(seed) {
-  let a = seed >>> 0;
-  return function next() {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  var SUMMIT_CONFIG = {
+    title: 'SUMMIT PASS',
+    subtitle: 'Mountain Time Trial',
+    carName: 'SUMMIT GT',
+    ghostName: 'GHOST — BEST LAP',
+    lapsTotal: 3,
+    sectorsTotal: 3,
+    // Speeds are km/h in the HUD; physics works in m/s (divide by 3.6).
+    topSpeedKmh: 224,
+    accelMs2: 15.0,
+    brakeMs2: 27.0,
+    dragPerSec: 0.22,
+    offRoadGrip: 0.55,
+    roadHalfWidth: 4.6,
+    // Hairpin braking: warn this far (metres) before a sharp turn.
+    brakeWarnMetres: 130,
+    // Ghost pace: fraction of the player's target speed on the same bend.
+    ghostPace: 0.985,
+    // Deterministic best-lap splits (seconds) used for the ghost + shot HUD.
+    bestSplits: [38.42, 41.05, 36.88],
+    bestLapTotal: 116.35,
+    // Shot defaults: [u, lap, speedKmh, ghostGapSeconds]
+    shots: {
+      start: { u: 0.015, lap: 1, speedKmh: 0, ghostGap: 0.00, sector: 1 },
+      play: { u: 0.47, lap: 2, speedKmh: 168, ghostGap: -0.42, sector: 2 },
+      hairpin: { u: 0.62, lap: 2, speedKmh: 96, ghostGap: 0.31, sector: 2 },
+      finish: { u: 0.975, lap: 3, speedKmh: 187, ghostGap: -0.87, sector: 3 },
+      end: { u: 0.999, lap: 3, speedKmh: 0, ghostGap: -1.24, sector: 3 }
+    },
+    palette: {
+      skyTop: '#2b3a6e',
+      skyMid: '#e8804f',
+      skyLow: '#f7b267',
+      fog: '#e08a52',
+      rock: '#8a7f78',
+      rockDark: '#5d564f',
+      pine: '#1d5c33',
+      pineDark: '#14401f',
+      trunk: '#5a3d24',
+      asphalt: '#3a3a40',
+      asphaltEdge: '#f5f0e1',
+      playerRed: '#d21f2b',
+      ghostCyan: '#37e0e6',
+      accentAmber: '#ffb02e',
+      hudBg: 'rgba(12,14,22,0.72)'
+    }
   };
-}
 
-export const SCENERY_SEED = 20261203;
-export const SUN = { elevation: 32, azimuth: 235 }; // long late-afternoon shadows
-export const FOG = { colour: 0xd9cfbc, near: 90, far: 420 };
-export const SKY = { top: 0x7fb2e8, horizon: 0xf2c98a };
-
-// Countdown before the clock starts.
-export const COUNTDOWN_SECONDS = 3;
-
-// Shot scene lengths, in seconds of simulated driving.
-export const SHOT = {
-  start: 4, // grid + countdown just finished
-  play: 22, // deep in the hairpins, fog in the valley below
-  end: 60, // at the summit gate with the final split
-};
+  global.SUMMIT_CONFIG = SUMMIT_CONFIG;
+})(typeof window !== 'undefined' ? window : globalThis);

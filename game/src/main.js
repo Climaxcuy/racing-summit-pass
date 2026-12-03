@@ -1,279 +1,357 @@
-// Summit Pass — main: the race itself.
-// One SummitRun holds the physics (distance along the pass, lateral offset,
-// speed, sectors, splits, ghost gap). The page loop steps it at a fixed
-// 60 Hz, draws it through render.js and reads keys through input.js.
-// ?shot=start|play|end stages a deterministic screenshot scene instead.
+// main.js — Summit Pass game loop: physics, HUD, minimap, countdown, results.
+// One job: glue config + track + car + input + render + shots + audio into a
+// playable time trial. Screenshot mode freezes a deterministic state.
+(function (global) {
+  'use strict';
 
-import { CAR, COUNTDOWN_SECONDS, GHOST, ROAD_HALF_WIDTH, SHOULDER, SECTOR_COUNT } from './config.js';
-import { cornerSpeed, stageShot } from './shots.js';
-import { createInput } from './input.js';
-import { createRenderer, updateHud, formatTime, formatGap } from './render.js';
-import { createAudio } from './audio.js';
+  var CFG = global.SUMMIT_CONFIG;
+  var THREE = global.THREE;
 
-const STEP = 1 / 60;
-const SECTOR_NAMES = ['VALLEY CLIMB', 'HAIRPIN STAIRS', 'SUMMIT PUSH'];
+  function $(id) { return document.getElementById(id); }
 
-// Signed curvature: how fast the road heading turns, per metre, with sign.
-// Positive turns push the car to the right, negative to the left.
-function signedCurvature(track, distance) {
-  const a = track.tangentAt(Math.max(0, distance - 3));
-  const b = track.tangentAt(Math.min(track.length, distance + 3));
-  const h1 = Math.atan2(a.x, a.z);
-  const h2 = Math.atan2(b.x, b.z);
-  let d = h2 - h1;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return d / 6;
-}
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
-export class SummitRun {
-  constructor(track) {
-    this.track = track;
-    this.ghostTable = this.simulateGhost();
-    this.reset();
+  function fmtClock(sec) {
+    var m = Math.floor(sec / 60);
+    var s = sec - m * 60;
+    return m + ':' + pad2(Math.floor(s)) + '.' + pad2(Math.floor((s % 1) * 100));
   }
 
-  reset() {
-    this.distance = 0;
-    this.lateral = 0;
-    this.latVel = 0;
-    this.speed = 0;
-    this.time = 0;
-    this.running = false;
-    this.countdown = COUNTDOWN_SECONDS;
-    this.finished = false;
-    this.sector = 0;
-    this.sectorTimes = [];
-    this.sectorStart = 0;
-    this.splitText = 'SPLIT --.--';
-    this.banner = 'SUMMIT PASS — 6 HAIRPINS TO THE TOP';
-    this.result = null;
-    this.steerAngle = 0;
-    this.lean = 0;
-  }
+  function start() {
+    var canvas = $('game-canvas');
+    var R = global.SUMMIT_RENDER.makeRenderer(THREE, canvas);
+    var renderer = R.renderer, scene = R.scene, camera = R.camera;
+    var track = global.SUMMIT_TRACK.buildTrack(THREE, scene, 7);
 
-  startClock() {
-    this.running = true;
-    this.countdown = 0;
-  }
+    var playerMesh = global.SUMMIT_CAR.buildCarMesh(THREE, { color: 0xd21f2b, name: 'summit-gt' });
+    var ghostMesh = global.SUMMIT_CAR.buildCarMesh(THREE, { color: 0x37e0e6, ghost: true, name: 'ghost' });
+    scene.add(playerMesh);
+    scene.add(ghostMesh);
 
-  // Ghost replay: the best lap, simulated once at GHOST.pace with the same
-  // fine timestep and the same cornering model as the player, sampled every
-  // quarter second so the gap readout is exact. A coarse step here used to
-  // make the ghost far slower than its pace (brake overshoot each step).
-  simulateGhost() {
-    const table = [];
-    let distance = 0;
-    let speed = 0;
-    let t = 0;
-    const dt = 1 / 60;
-    while (distance < this.track.length && t < 180) {
-      const look = distance + speed * 1.1;
-      const target = cornerSpeed(this.track.curvatureAtDistance(look)) * GHOST.pace;
-      if (speed < target) speed += CAR.accel * dt;
-      else if (speed > target) speed -= CAR.brake * dt;
-      speed = Math.max(0, Math.min(CAR.maxSpeed, speed));
-      distance += speed * dt;
-      t += dt;
-      if (Math.round(t * 4) !== Math.round((t - dt) * 4)) table.push({ t, distance });
-    }
-    table.push({ t, distance });
-    return table;
-  }
+    var input = global.SUMMIT_INPUT.makeInput();
+    input.bindCanvas(canvas);
+    var audio = global.SUMMIT_AUDIO.makeAudio();
 
-  ghostDistanceAt(time) {
-    const table = this.ghostTable;
-    if (time <= 0) return 0;
-    for (let i = 0; i < table.length; i += 1) {
-      if (table[i].t >= time) return table[i].distance;
-    }
-    return table.length ? table[table.length - 1].distance : 0;
-  }
+    var shot = global.SUMMIT_SHOTS.getShot();
+    var topMs = CFG.topSpeedKmh / 3.6;
 
-  ghostGapSeconds() {
-    const ghostD = this.ghostDistanceAt(this.time);
-    return (this.distance - ghostD) / Math.max(8, this.speed);
-  }
-
-  step(dt, input) {
-    if (!this.running || this.finished) return;
-    // Countdown ticks in the page loop, not here; the clock runs only after GO.
-    this.time += dt;
-    // Longitudinal: throttle, brake, drag, off-road grip loss.
-    const offRoad = Math.abs(this.lateral) > ROAD_HALF_WIDTH;
-    const top = offRoad ? CAR.maxSpeed * CAR.gripOffRoad : CAR.maxSpeed;
-    if (input.up) this.speed += CAR.accel * dt;
-    if (input.down) this.speed -= CAR.brake * dt;
-    if (input.handbrake) this.speed -= CAR.brake * 0.6 * dt;
-    this.speed -= this.speed * 0.05 * dt + this.speed * this.speed * 0.0012 * dt;
-    if (offRoad) this.speed -= this.speed * 0.55 * dt;
-    this.speed = Math.max(0, Math.min(top, this.speed));
-    // Lateral: steering fights the centrifugal push of the corner.
-    // steer +1 (right key) moves the car toward +lateral (the right side of
-    // the road); a corner pushes it outward, away from the turn.
-    const steer = typeof input.steer === 'number' ? input.steer : (input.left ? -1 : 0) + (input.right ? 1 : 0);
-    const curve = signedCurvature(this.track, this.distance);
-    const push = curve * this.speed * this.speed * 0.55;
-    this.latVel += (steer * 16 - push) * dt;
-    this.latVel *= Math.max(0, 1 - 3.2 * dt);
-    this.lateral += this.latVel * dt;
-    const edge = ROAD_HALF_WIDTH + SHOULDER + 1.5;
-    if (this.lateral > edge) {
-      this.lateral = edge;
-      this.latVel = -Math.abs(this.latVel) * 0.4;
-    } else if (this.lateral < -edge) {
-      this.lateral = -edge;
-      this.latVel = Math.abs(this.latVel) * 0.4;
-    }
-    this.steerAngle = steer * 0.16 + this.latVel * 0.012;
-    this.lean = steer;
-    this.distance += this.speed * dt;
-    // Sectors: crossing a bound banks the split and the delta vs the ghost.
-    const nextBound = this.track.sectorBounds[this.sector + 1];
-    if (nextBound !== undefined && this.distance >= nextBound) {
-      const split = this.time - this.sectorStart;
-      this.sectorTimes.push(split);
-      const ghostSplit = this.ghostSplit(this.sector);
-      this.splitText = `SPLIT ${formatGap(split - ghostSplit)}`;
-      this.sectorStart = this.time;
-      this.sector += 1;
-      if (this.sector < SECTOR_COUNT) this.banner = `${SECTOR_NAMES[this.sector]} — SECTOR ${this.sector + 1}`;
-    }
-    if (this.distance >= this.track.length) {
-      this.distance = this.track.length;
-      this.finished = true;
-      const split = this.time - this.sectorStart;
-      this.sectorTimes.push(split);
-      const ghostTotal = this.ghostTable.length ? this.ghostTable[this.ghostTable.length - 1].t : 0;
-      const totalGap = this.time - ghostTotal;
-      this.banner = 'FINISH';
-      this.result = {
-        title: totalGap <= 0 ? 'SUMMIT CONQUERED — NEW BEST' : 'SUMMIT REACHED',
-        lines: [
-          `TOTAL  ${formatTime(this.time)}  (${formatGap(totalGap)} vs ghost)`,
-          `S1 ${formatTime(this.sectorTimes[0] ?? 0)}   S2 ${formatTime(this.sectorTimes[1] ?? 0)}   S3 ${formatTime(this.sectorTimes[2] ?? 0)}`,
-          'Press R or click to run the pass again',
-        ],
-      };
-    }
-  }
-
-  ghostSplit(sector) {
-    // Ghost sector time from the replay table: time it reaches each bound.
-    const bounds = this.track.sectorBounds;
-    const timeAt = (d) => {
-      for (let i = 0; i < this.ghostTable.length; i += 1) {
-        if (this.ghostTable[i].distance >= d) return this.ghostTable[i].t;
-      }
-      return this.ghostTable.length ? this.ghostTable[this.ghostTable.length - 1].t : 0;
+    // --- State -------------------------------------------------------------
+    var state = {
+      player: global.SUMMIT_CAR.makeCarState(0.0, 0, 0),
+      ghost: global.SUMMIT_CAR.makeCarState(0.0, 0, 0),
+      time: 0,
+      lapStart: 0,
+      lapTimes: [],
+      splits: [null, null, null],
+      sector: 1,
+      sectorStart: 0,
+      ghostGapSec: 0,
+      countdown: 3.2,       // 3-2-1-GO at race start (live only)
+      running: false,
+      finished: false,
+      finalTime: null,
+      autopilot: false,
+      brakeCue: false,
+      nextHairpin: null,
+      speedKmh: 0
     };
-    return timeAt(bounds[sector + 1]) - timeAt(bounds[sector]);
-  }
-}
 
-function hudState(run, view) {
-  return {
-    sector: Math.min(run.sector, SECTOR_COUNT - 1),
-    sectorName: SECTOR_NAMES[Math.min(run.sector, SECTOR_COUNT - 1)],
-    splitText: run.splitText,
-    speedKmh: run.speed * 3.6,
-    time: run.time,
-    ghostGap: run.running ? run.ghostGapSeconds() : 0,
-    distance: run.distance,
-    trackLength: run.track.length,
-    finished: run.finished,
-    banner: run.finished ? '' : run.banner,
-    countdown: run.countdown > 0 && !run.finished ? (run.countdown > 0.5 ? String(Math.ceil(run.countdown)) : 'GO!') : '',
-    result: run.result,
-  };
-}
+    var smooth = { look: new THREE.Vector3(0, 2, 20) };
+    var clock = { last: performance.now() };
 
-function boot() {
-  const canvas = document.getElementById('game');
-  const view = createRenderer(canvas);
-  const run = new SummitRun(view.track);
-  const input = createInput();
-  const audio = createAudio();
-  const params = new URLSearchParams(window.location.search);
-  const shot = params.get('shot');
-  const shotMode = shot === 'start' || shot === 'play' || shot === 'end';
-
-  function resize() {
-    view.resize(window.innerWidth, window.innerHeight);
-  }
-  window.addEventListener('resize', resize);
-  resize();
-
-  if (shotMode) {
-    const scene = stageShot(shot, run);
-    run.countdown = 0;
-    const frame = {
-      distance: run.distance,
-      lateral: run.lateral,
-      steerAngle: run.steerAngle,
-      speed: run.speed,
-      lean: run.lean,
-      ghostDistance: run.ghostDistanceAt(run.time),
-    };
-    // The chase camera eases toward the car; draw repeatedly so it settles
-    // on the car before the screenshot is taken (one draw leaves it mid-air).
-    for (let i = 0; i < 12; i += 1) view.draw(frame);
-    updateHud({
-      ...hudState(run, view),
-      banner: scene === 'end' ? 'FINISH' : scene === 'play' ? 'HAIRPIN STAIRS — SECTOR 2' : 'SUMMIT PASS — 6 HAIRPINS TO THE TOP',
-      countdown: '',
-      result: scene === 'end' ? run.result : null,
-    });
-    document.getElementById('status').textContent =
-      `Summit Pass screenshot scene: ${scene}, ${formatTime(run.time)}`;
-    return;
-  }
-
-  let last = performance.now();
-  let acc = 0;
-  input.onClick = () => {
-    audio.unlock();
-    if (run.finished) {
-      run.reset();
-      return;
-    }
-    if (!run.running && run.countdown > 0) {
-      // Clicking skips the wait: the countdown still shows, clock starts at GO.
-    }
-  };
-  window.addEventListener('keydown', (event) => {
-    if (event.code === 'KeyR' && run.finished) run.reset();
-  });
-
-  function frame(now) {
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    if (!run.finished) {
-      if (run.countdown > 0) {
-        run.countdown -= dt;
-        if (run.countdown <= 0) run.startClock();
-      } else if (!run.running) {
-        run.startClock();
+    // --- Minimap -----------------------------------------------------------
+    var mapCanvas = $('minimap');
+    var mapCtx = mapCanvas.getContext('2d');
+    function drawMinimap() {
+      var w = mapCanvas.width, h = mapCanvas.height;
+      mapCtx.clearRect(0, 0, w, h);
+      mapCtx.fillStyle = 'rgba(10,12,20,0.55)';
+      mapCtx.fillRect(0, 0, w, h);
+      // Track polyline (plan view, normalised to the canvas).
+      var pts = track.table.samples;
+      var minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      pts.forEach(function (s) {
+        minX = Math.min(minX, s.point.x); maxX = Math.max(maxX, s.point.x);
+        minZ = Math.min(minZ, s.point.z); maxZ = Math.max(maxZ, s.point.z);
+      });
+      function px(p) {
+        return [
+          10 + (p.x - minX) / (maxX - minX) * (w - 20),
+          10 + (p.z - minZ) / (maxZ - minZ) * (h - 20)
+        ];
       }
+      mapCtx.strokeStyle = '#f5f0e1';
+      mapCtx.lineWidth = 5;
+      mapCtx.beginPath();
+      pts.forEach(function (s, i) {
+        var xy = px(s.point);
+        if (i === 0) mapCtx.moveTo(xy[0], xy[1]); else mapCtx.lineTo(xy[0], xy[1]);
+      });
+      mapCtx.closePath();
+      mapCtx.stroke();
+      mapCtx.strokeStyle = '#ffb02e';
+      mapCtx.lineWidth = 2;
+      mapCtx.stroke();
+      // Sector ticks.
+      mapCtx.fillStyle = '#ffb02e';
+      [1 / 3, 2 / 3].forEach(function (u) {
+        var at = global.SUMMIT_TRACK.pointAt(track.table, u);
+        var xy = px(at.point);
+        mapCtx.fillRect(xy[0] - 2, xy[1] - 2, 4, 4);
+      });
+      // Ghost dot (cyan) then player dot (red, on top).
+      function dot(u, lat, color, r) {
+        var at = global.SUMMIT_TRACK.pointAt(track.table, u);
+        var xy = px(at.point);
+        mapCtx.fillStyle = color;
+        mapCtx.beginPath();
+        mapCtx.arc(xy[0], xy[1], r, 0, Math.PI * 2);
+        mapCtx.fill();
+      }
+      dot(state.ghost.u, 0, '#37e0e6', 4);
+      dot(state.player.u, 0, '#ff2a2a', 5);
+      mapCtx.strokeStyle = '#ffffff';
+      mapCtx.lineWidth = 1;
+      var pxy = px(global.SUMMIT_TRACK.pointAt(track.table, state.player.u).point);
+      mapCtx.beginPath();
+      mapCtx.arc(pxy[0], pxy[1], 7, 0, Math.PI * 2);
+      mapCtx.stroke();
     }
-    acc += dt;
-    while (acc >= STEP) {
-      run.step(STEP, input);
-      acc -= STEP;
-    }
-    audio.update(run.speed / CAR.maxSpeed, run.running && !run.finished);
-    view.draw({
-      distance: run.distance,
-      lateral: run.lateral,
-      steerAngle: run.steerAngle,
-      speed: run.speed,
-      lean: run.lean,
-      ghostDistance: run.ghostDistanceAt(run.time),
-    });
-    updateHud(hudState(run, view));
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
-}
 
-boot();
+    // --- HUD ----------------------------------------------------------------
+    function setText(id, text) {
+      var el = $(id);
+      if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    function updateHUD() {
+      var lap = state.player.lap;
+      setText('hud-lap', 'LAP ' + Math.min(lap, CFG.lapsTotal) + '/' + CFG.lapsTotal);
+      setText('hud-sector', 'SEKTOR ' + state.sector + '/' + CFG.sectorsTotal);
+      setText('hud-speed', String(Math.round(state.speedKmh)));
+      setText('hud-time', fmtClock(state.time));
+      setText('hud-best', global.SUMMIT_SHOTS.fmtTime(CFG.bestLapTotal));
+      setText('hud-gap', global.SUMMIT_SHOTS.fmtGap(state.ghostGapSec));
+      setText('hud-gap-label', state.ghostGapSec <= 0 ? 'GHOST GAP — AHEAD' : 'GHOST GAP — BEHIND');
+      var gapEl = $('hud-gap');
+      if (gapEl) gapEl.style.color = state.ghostGapSec <= 0 ? '#7dff8a' : '#ff5a5a';
+      setText('hud-pos', state.ghostGapSec <= 0 ? 'P1 · +' + Math.abs(state.ghostGapSec).toFixed(2) + 's' : 'P2 · -' + Math.abs(state.ghostGapSec).toFixed(2) + 's');
+      var sl = $('speedlines');
+      if (sl) sl.style.display = state.speedKmh > 140 ? 'block' : 'none';
+      var splits = state.splits;
+      setText('hud-s1', splits[0] === null ? (state.sector === 1 ? 'LIVE' : '--.--') : splits[0].toFixed(2));
+      setText('hud-s2', splits[1] === null ? (state.sector === 2 ? 'LIVE' : '--.--') : splits[1].toFixed(2));
+      setText('hud-s3', splits[2] === null ? (state.sector === 3 ? 'LIVE' : '--.--') : splits[2].toFixed(2));
+      var nh = state.nextHairpin;
+      var cue = $('hud-brake');
+      if (cue) {
+        var show = state.brakeCue && nh;
+        cue.style.display = show ? 'block' : 'none';
+        if (show) setText('hud-brake-text', '⚠ BRAKE EARLY — ' + nh.name + ' IN ' + Math.round(nh.metres) + 'm');
+      }
+      var finalBanner = $('hud-final');
+      if (finalBanner) finalBanner.style.display = (state.player.lap === CFG.lapsTotal && !state.finished) ? 'block' : 'none';
+      var speedo = $('hud-speed');
+      if (speedo) speedo.style.color = state.speedKmh > 150 ? '#ffb02e' : '#ffffff';
+      drawMinimap();
+    }
+
+    function showResults() {
+      var overlay = $('results');
+      if (!overlay) return;
+      overlay.style.display = 'block';
+      setText('res-time', fmtClock(state.finalTime));
+      setText('res-best', global.SUMMIT_SHOTS.fmtTime(CFG.bestLapTotal));
+      setText('res-gap', global.SUMMIT_SHOTS.fmtGap(state.finalTime - CFG.bestLapTotal));
+      setText('res-s1', state.splits[0] !== null ? state.splits[0].toFixed(2) : '--.--');
+      setText('res-s2', state.splits[1] !== null ? state.splits[1].toFixed(2) : '--.--');
+      setText('res-s3', state.splits[2] !== null ? state.splits[2].toFixed(2) : '--.--');
+      setText('res-lap1', state.lapTimes[0] !== undefined ? fmtClock(state.lapTimes[0]) : '--:--.--');
+      setText('res-lap2', state.lapTimes[1] !== undefined ? fmtClock(state.lapTimes[1]) : '--:--.--');
+      setText('res-lap3', state.lapTimes[2] !== undefined ? fmtClock(state.lapTimes[2]) : '--:--.--');
+    }
+
+    // --- Physics step --------------------------------------------------------
+    function step(dt) {
+      var inp = input.poll();
+      var p = state.player;
+
+      // Countdown gates the start in live play.
+      if (state.countdown > 0) {
+        state.countdown -= dt;
+        if (state.countdown <= 0) { state.running = true; setText('hud-count', 'GO!'); }
+        else setText('hud-count', String(Math.ceil(state.countdown)));
+      } else if (state.running) {
+        var countEl = $('hud-count');
+        if (countEl && countEl.textContent !== '') setText('hud-count', '');
+      }
+
+      var throttle = state.running && (inp.up || state.autopilot);
+      var braking = state.running && inp.down;
+      var target = global.SUMMIT_CAR.targetSpeedMs(track, p.u, topMs);
+
+      if (state.running && !state.finished) {
+        if (throttle) p.speedMs += CFG.accelMs2 * dt;
+        if (braking) p.speedMs -= CFG.brakeMs2 * dt;
+        // Autopilot brakes itself into hairpins (shots + attract mode).
+        if (state.autopilot && p.speedMs > target) p.speedMs -= CFG.brakeMs2 * 0.9 * dt;
+        p.speedMs -= p.speedMs * CFG.dragPerSec * dt;
+        if (Math.abs(p.lateral) > CFG.roadHalfWidth) p.speedMs -= p.speedMs * 0.4 * dt;
+        p.speedMs = Math.max(0, Math.min(topMs, p.speedMs));
+        // Steering: lateral velocity grows with speed; hairpins push outward.
+        var steerRate = 6.5 * (0.35 + 0.65 * (p.speedMs / topMs));
+        p.lateral += inp.steer * steerRate * dt * (p.speedMs / topMs + 0.15);
+        var ahead = global.SUMMIT_TRACK.pointAt(track.table, p.u + 0.004);
+        p.lateral -= ahead.turn * 260 * dt * (p.speedMs / topMs);
+        p.lateral = Math.max(-6.5, Math.min(6.5, p.lateral));
+        // Advance along the loop.
+        var prevU = p.u;
+        p.u += (p.speedMs * dt) / track.length;
+        if (p.u >= 1) {
+          p.u -= 1;
+          state.lapTimes.push(state.time - state.lapStart);
+          state.lapStart = state.time;
+          p.lap += 1;
+          if (p.lap > CFG.lapsTotal) {
+            state.finished = true;
+            state.finalTime = state.time;
+            p.speedMs = 0;
+            showResults();
+          }
+        }
+        // Sectors: split recorded when crossing 1/3 and 2/3 of the lap.
+        var lapU = p.u;
+        var newSector = lapU < 1 / 3 ? 1 : (lapU < 2 / 3 ? 2 : 3);
+        if (newSector !== state.sector) {
+          if (newSector > state.sector) state.splits[state.sector - 1] = state.time - state.sectorStart;
+          state.sector = newSector;
+          state.sectorStart = state.time;
+        }
+        state.time += dt;
+      }
+
+      // Ghost: best-lap pace, same road, deterministic from lap time.
+      var g = state.ghost;
+      var ghostTarget = global.SUMMIT_CAR.targetSpeedMs(track, g.u, topMs) * CFG.ghostPace;
+      g.speedMs += (ghostTarget - g.speedMs) * Math.min(1, dt * 1.5);
+      if (state.running && !state.finished) {
+        g.u += (g.speedMs * dt) / track.length;
+        if (g.u >= 1) g.u -= 1;
+      }
+      // Gap in seconds: distance along track / current speed.
+      var du = g.u - p.u;
+      if (du > 0.5) du -= 1;
+      if (du < -0.5) du += 1;
+      var distMetres = du * track.length;
+      state.ghostGapSec = p.speedMs > 1 ? -(distMetres / Math.max(8, p.speedMs)) : 0;
+      // Note: negative gap = player ahead of the ghost.
+
+      // Brake cue: next hairpin close and still too fast for it.
+      var nh = global.SUMMIT_CAR.nextHairpin(track, p.u);
+      state.nextHairpin = nh;
+      state.brakeCue = !!nh && nh.metres < CFG.brakeWarnMetres && p.speedMs > 30;
+
+      state.speedKmh = p.speedMs * 3.6;
+
+      // Place meshes + spin wheels.
+      global.SUMMIT_CAR.placeCarOnTrack(track, playerMesh, p, -inp.steer * 0.12);
+      global.SUMMIT_CAR.placeCarOnTrack(track, ghostMesh, g, 0);
+      var spin = (p.speedMs * dt) / 0.38;
+      playerMesh.userData.wheels.forEach(function (w) { w.rotation.x += spin; });
+      ghostMesh.userData.wheels.forEach(function (w) { w.rotation.x += spin * 0.98; });
+
+      audio.update(state.speedKmh, braking, throttle);
+    }
+
+    // --- Shot mode: frozen deterministic frame -------------------------------
+    function applyShot() {
+      var s = shot;
+      state.player = global.SUMMIT_CAR.makeCarState(s.u, s.playerLateral, s.speedKmh / 3.6);
+      state.player.lap = s.lap;
+      state.player.sector = s.sector;
+      state.ghost = global.SUMMIT_CAR.makeCarState(
+        (s.u + s.ghostAheadMetres / track.length + 1) % 1,
+        s.ghostLateral, s.speedKmh / 3.6 * CFG.ghostPace);
+      state.ghost.lap = s.lap;
+      state.sector = s.sector;
+      state.time = s.lap === 1 ? 4.0 : (s.lap === 2 ? 34.42 + (s.u - 0.33) * 60 : 78.9 + (s.u - 0.66) * 40);
+      if (s.key === 'finish') state.time = 112.04;
+      if (s.key === 'end') state.time = CFG.bestLapTotal - 1.24;
+      state.ghostGapSec = s.ghostGap;
+      state.speedKmh = s.speedKmh;
+      state.countdown = 0;
+      state.running = false;
+      state.splits = [null, null, null];
+      if (s.sector >= 2) state.splits[0] = CFG.bestSplits[0] - 0.31;
+      if (s.sector >= 3) state.splits[1] = CFG.bestSplits[1] + 0.18;
+      state.nextHairpin = global.SUMMIT_CAR.nextHairpin(track, s.u);
+      state.brakeCue = (s.key === 'hairpin' || s.key === 'play');
+      state.player.speedMs = s.speedKmh / 3.6;
+      if (s.key === 'end') {
+        state.finished = true;
+        state.finalTime = state.time;
+        state.splits = [CFG.bestSplits[0] - 0.31, CFG.bestSplits[1] + 0.18, 35.77];
+        state.lapTimes = [38.11, 41.23, 35.77];
+        showResults();
+      }
+      // One placement + one camera snap, then a single render.
+      global.SUMMIT_CAR.placeCarOnTrack(track, playerMesh, state.player, 0);
+      global.SUMMIT_CAR.placeCarOnTrack(track, ghostMesh, state.ghost, 0);
+      var at = global.SUMMIT_TRACK.pointAt(track.table, s.u);
+      var back = at.tangent.clone().multiplyScalar(-1);
+      var side = new THREE.Vector3(-at.tangent.z, 0, at.tangent.x).normalize();
+      camera.position.copy(at.point).addScaledVector(side, state.player.lateral * 0.85).addScaledVector(back, 9.8).add(new THREE.Vector3(0, 4.0, 0));
+      smooth.look.copy(at.point).addScaledVector(at.tangent, 16).add(new THREE.Vector3(0, 1.2, 0));
+      camera.lookAt(smooth.look);
+      camera.fov = 70 + Math.min(14, s.speedKmh / 16);
+      camera.updateProjectionMatrix();
+      updateHUD();
+      renderer.render(scene, camera);
+      window.__shotReady = true;
+      document.title = 'SUMMIT PASS — shot ' + s.name + ' ready';
+    }
+
+    // --- Live loop ------------------------------------------------------------
+    function frame(now) {
+      var dt = Math.min(0.05, (now - clock.last) / 1000);
+      clock.last = now;
+      if (input.state.restart && state.running) {
+        state.player = global.SUMMIT_CAR.makeCarState(0, 0, 0);
+        state.ghost = global.SUMMIT_CAR.makeCarState(0, 0, 0);
+        state.time = 0; state.lapStart = 0; state.lapTimes = [];
+        state.splits = [null, null, null]; state.sector = 1; state.sectorStart = 0;
+        state.countdown = 3.2; state.running = false; state.finished = false;
+        $('results').style.display = 'none';
+      }
+      if (input.state.anyKey) audio.ensure();
+      step(dt);
+      global.SUMMIT_RENDER.updateChaseCamera(THREE, camera, track, playerMesh, state.player, state.speedKmh, dt, smooth);
+      updateHUD();
+      renderer.render(scene, camera);
+      requestAnimationFrame(frame);
+    }
+
+    // --- Boot ------------------------------------------------------------------
+    if (shot) {
+      applyShot();
+      // Keep rendering the frozen frame so headless capture always sees it.
+      setInterval(function () { renderer.render(scene, camera); }, 250);
+    } else {
+      // Attract mode: autopilot drives until the player touches a key.
+      state.autopilot = true;
+      state.countdown = 0;
+      state.running = true;
+      var stopAuto = function () { state.autopilot = false; };
+      window.addEventListener('keydown', stopAuto, { once: true });
+      window.addEventListener('pointerdown', stopAuto, { once: true });
+      requestAnimationFrame(frame);
+    }
+    window.__summit = { state: state, track: track };
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

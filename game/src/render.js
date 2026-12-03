@@ -1,145 +1,74 @@
-// Summit Pass — render: the three.js scene, the chase camera, the sun and
-// the HUD. The game loop owns physics; this file only draws what it is told.
+// render.js — Summit Pass renderer: scene, sunset sky, fog, chase camera.
+// One job: three.js setup + camera. No gameplay, no HUD.
+(function (global) {
+  'use strict';
 
-import { FOG, SKY, SUN } from './config.js';
-import { SummitTrack } from './track.js';
-import { buildCoupe, placeCarOnRoad } from './car.js';
+  var CFG = global.SUMMIT_CONFIG;
 
-export function createRenderer(canvas) {
-  const THREE = window.THREE;
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-  const scene = new THREE.Scene();
-  scene.background = new THREE.Color(SKY.horizon);
-  scene.fog = new THREE.Fog(FOG.colour, FOG.near, FOG.far);
-
-  const camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.1, 1200);
-
-  // Late-afternoon sun: low, warm, long shadows down the valley.
-  const sun = new THREE.DirectionalLight(0xffe0b0, 1.35);
-  const az = (SUN.azimuth * Math.PI) / 180;
-  const el = (SUN.elevation * Math.PI) / 180;
-  sun.position.set(Math.cos(az) * Math.cos(el) * 200, Math.sin(el) * 200, Math.sin(az) * Math.cos(el) * 200);
-  sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.camera.left = -60;
-  sun.shadow.camera.right = 60;
-  sun.shadow.camera.top = 60;
-  sun.shadow.camera.bottom = -60;
-  sun.shadow.camera.far = 500;
-  scene.add(sun);
-  scene.add(new THREE.AmbientLight(0x8fa8c8, 0.55));
-  // Warm hemisphere so the valley floor is not black under the fog.
-  scene.add(new THREE.HemisphereLight(0xbfd8ff, 0x4a5a3a, 0.5));
-
-  const track = new SummitTrack(THREE);
-  track.buildScene(scene);
-
-  const car = buildCoupe(THREE);
-  car.traverse((obj) => {
-    if (obj.isMesh) obj.castShadow = true;
-  });
-  scene.add(car);
-  const ghost = buildCoupe(THREE, { colour: 0x9fd8ff, ghost: true });
-  scene.add(ghost);
-
-  // Speed lines: a thin translucent streak that appears at high speed.
-  const streakMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0 });
-  const streaks = new THREE.Group();
-  for (let i = 0; i < 24; i += 1) {
-    const streak = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 2.2), streakMat);
-    streak.position.set((Math.random() - 0.5) * 14, 1 + Math.random() * 4, -8 - Math.random() * 18);
-    streaks.add(streak);
+  function skyTexture(THREE) {
+    var c = document.createElement('canvas');
+    c.width = 4; c.height = 512;
+    var g = c.getContext('2d');
+    var grad = g.createLinearGradient(0, 0, 0, 512);
+    grad.addColorStop(0.0, CFG.palette.skyTop);
+    grad.addColorStop(0.45, '#7a5a8e');
+    grad.addColorStop(0.72, CFG.palette.skyMid);
+    grad.addColorStop(1.0, CFG.palette.skyLow);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 4, 512);
+    var t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
   }
-  camera.add(streaks);
-  scene.add(camera);
 
-  function resize(width, height) {
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
+  function makeRenderer(THREE, canvas) {
+    var renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(1280, 720);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+
+    var scene = new THREE.Scene();
+    scene.background = skyTexture(THREE);
+    scene.fog = new THREE.Fog(0xe08a52, 55, 320);
+
+    // Low sun, warm key light + cool sky fill (long afternoon shadows).
+    var sun = new THREE.DirectionalLight(0xffd9a0, 2.4);
+    sun.position.set(-120, 140, 60);
+    scene.add(sun);
+    var hemi = new THREE.HemisphereLight(0x8a7ec0, 0x4a5a3a, 1.15);
+    scene.add(hemi);
+
+    var camera = new THREE.PerspectiveCamera(72, 1280 / 720, 0.1, 1200);
+    return { renderer: renderer, scene: scene, camera: camera };
+  }
+
+  // Chase camera: behind the car, above it, looking slightly ahead; FOV
+  // widens with speed so velocity is visible in the frame.
+  function updateChaseCamera(THREE, camera, track, carMesh, state, speedKmh, dt, smooth) {
+    var at = global.SUMMIT_TRACK.pointAt(track.table, state.u);
+    var back = at.tangent.clone().multiplyScalar(-1);
+    var side = new THREE.Vector3(-at.tangent.z, 0, at.tangent.x).normalize();
+    var eye = at.point.clone()
+      .addScaledVector(side, state.lateral * 0.85)
+      .addScaledVector(back, 9.8)
+      .add(new THREE.Vector3(0, 4.0, 0));
+    var look = at.point.clone()
+      .addScaledVector(side, state.lateral * 0.5)
+      .addScaledVector(at.tangent, 16)
+      .add(new THREE.Vector3(0, 1.2, 0));
+    var k = Math.min(1, dt * 6);
+    camera.position.lerp(eye, k);
+    smooth.look.lerp(look, k);
+    camera.lookAt(smooth.look);
+    var targetFov = 70 + Math.min(14, speedKmh / 16);
+    camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 3);
     camera.updateProjectionMatrix();
   }
 
-  // Chase camera: behind and above the car, looking down the road, with the
-  // field of view widening a little as speed rises (speed you can see).
-  function draw(view) {
-    placeCarOnRoad(track, car, view.distance, view.lateral, view.steerAngle);
-    car.userData.lean = view.lean;
-    for (const wheel of car.userData.wheels) wheel.rotation.x += view.speed * 0.016 * 0.36;
-    placeCarOnRoad(track, ghost, view.ghostDistance, -2.4, 0);
-    ghost.visible = view.ghostDistance >= 0 && view.ghostDistance < track.length;
-
-    const p = track.pointAt(view.distance);
-    const tan = track.tangentAt(view.distance);
-    const back = 9.5 + view.speed * 0.03;
-    const camPos = new THREE.Vector3(p.x - tan.x * back, p.y + 4.2 + view.speed * 0.008, p.z - tan.z * back);
-    camera.position.lerp(camPos, 0.35);
-    const look = new THREE.Vector3(p.x + tan.x * 14, p.y + 1.2, p.z + tan.z * 14);
-    camera.lookAt(look);
-    const targetFov = 62 + Math.min(14, view.speed * 0.28);
-    camera.fov += (targetFov - camera.fov) * 0.1;
-    camera.updateProjectionMatrix();
-    streakMat.opacity = Math.max(0, Math.min(0.35, (view.speed - 30) / 60));
-    streaks.position.copy(camera.position);
-    streaks.rotation.copy(camera.rotation);
-    sun.target.position.copy(p);
-    sun.target.updateMatrixWorld();
-    renderer.render(scene, camera);
-  }
-
-  return { THREE, scene, camera, renderer, track, car, ghost, resize, draw };
-}
-
-// ---- HUD (DOM overlay, updated every frame) ----
-
-const $ = (id) => document.getElementById(id);
-
-export function formatTime(seconds) {
-  if (!Number.isFinite(seconds)) return '--:--.---';
-  const m = Math.floor(seconds / 60);
-  const s = seconds - m * 60;
-  return `${String(m).padStart(2, '0')}:${s.toFixed(3).padStart(6, '0')}`;
-}
-
-export function formatGap(seconds) {
-  if (!Number.isFinite(seconds)) return '--.--';
-  const sign = seconds >= 0 ? '+' : '-';
-  return `${sign}${Math.abs(seconds).toFixed(2)}`;
-}
-
-export function updateHud(hud) {
-  $('hud-sector').textContent = `SEKTOR ${hud.sector + 1}/3`;
-  $('hud-split').textContent = hud.splitText;
-  $('hud-finish').textContent = hud.finished ? 'FINISH ✓' : `FINISH ${Math.max(0, Math.round(hud.trackLength - hud.distance))}m`;
-  $('hud-speed').textContent = `${Math.round(hud.speedKmh)}`;
-  $('hud-time').textContent = formatTime(hud.time);
-  $('hud-gap').textContent = formatGap(hud.ghostGap);
-  $('hud-gap').className = hud.ghostGap <= 0 ? 'good' : 'bad';
-  $('hud-progress').style.width = `${Math.min(100, (hud.distance / hud.trackLength) * 100)}%`;
-  $('hud-sector-mark').textContent = hud.sectorName;
-  const banner = $('hud-banner');
-  if (hud.banner) {
-    banner.textContent = hud.banner;
-    banner.classList.remove('hidden');
-  } else {
-    banner.classList.add('hidden');
-  }
-  const count = $('hud-countdown');
-  if (hud.countdown) {
-    count.textContent = hud.countdown;
-    count.classList.remove('hidden');
-  } else {
-    count.classList.add('hidden');
-  }
-  const result = $('hud-result');
-  if (hud.result) {
-    $('result-title').textContent = hud.result.title;
-    $('result-lines').innerHTML = hud.result.lines.map((l) => `<div>${l}</div>`).join('');
-    result.classList.remove('hidden');
-  } else {
-    result.classList.add('hidden');
-  }
-}
+  global.SUMMIT_RENDER = {
+    makeRenderer: makeRenderer,
+    updateChaseCamera: updateChaseCamera
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

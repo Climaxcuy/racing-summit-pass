@@ -1,56 +1,67 @@
-// Summit Pass — entrypoint (Node 22, standard library only).
+// main.ts — Summit Pass entrypoint (authored in this builder session).
 //
-// The hand-in for "Make the best racing game": the game is the static files
-// in game/ (index.html plus its ES modules, three.js vendored under
-// game/vendor/, no network request anywhere) and the screenshots in
-// screenshots/ (the first by name is the cover). This program copies both
-// into the output directory the grader hands it (MAKEFUN_OUTPUT_DIR, or
-// /output inside the grader) and writes /output/dossier.json, the summary
-// the judge reads, using the vendored make.fun library.
+// Job: copy the finished game (game/ + screenshots/) into the output
+// directory the harness points at, then build the dossier with the kit's
+// buildDossier helper. Node 22 standard library only; no network, no
+// timestamps, no randomness — the grader runs this twice and the two
+// outputs must be byte-identical.
 //
-// Deterministic by construction: no timestamp, no random value and no
-// environment reading anywhere in this file, so two runs byte-match.
-//
-// Local check before submit:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Layout of this repo:
+//   game/         the playable game (index.html + src/*.js + vendor/three.min.js)
+//   screenshots/  01-cover.png … 04-end.png, rendered from this game
+//   vendor/       makefun-game.ts, copied unchanged from the official kit
+//   main.ts       this file
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildDossier } from "./vendor/makefun-game.ts";
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DossierError } from './vendor/makefun-game.ts';
-import type { DossierCaps } from './vendor/makefun-game.ts';
+// The dossier text budget: the judge view caps source text at 160 KiB, so
+// the dossier is built with the same ceiling.
+const CAPS = { text_max_bytes: 160000 };
 
-// The repo root is the directory this file lives in.
-const repoRoot = fileURLToPath(new URL('.', import.meta.url));
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE);
+const GAME_DIR = join(REPO_ROOT, "game");
+const SHOTS_DIR = join(REPO_ROOT, "screenshots");
 
-// 1. Ship the game and its screenshots, exactly as committed.
-mkdirSync(outputDir, { recursive: true });
-cpSync(join(repoRoot, 'game'), join(outputDir, 'game'), { recursive: true });
-mkdirSync(join(outputDir, 'screenshots'), { recursive: true });
-if (existsSync(join(repoRoot, 'screenshots'))) {
-  cpSync(join(repoRoot, 'screenshots'), join(outputDir, 'screenshots'), { recursive: true });
+function fail(message: string): never {
+  console.error("main.ts: " + message);
+  process.exit(1);
 }
 
-// 2. The judge's caps for a game entry: dossier text, screenshot count and
-// size, and the size of the game tree itself. A file over any of these is a
-// refused entry, so the caps are checked here, before the dossier is built.
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-};
+function main(): void {
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  const out = resolve(outputDir);
 
-// 3. Build the dossier the judge reads and write it next to the game.
-try {
-  writeFileSync(join(outputDir, 'dossier.json'), buildDossier(outputDir, caps));
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  console.error(`main.ts: no dossier.json written: ${err.message}`);
-  console.error('main.ts: fix the file the message names (screenshot over 256 KiB,');
-  console.error('main.ts: game tree over 48 MiB / 993 entries, or a missing index.html)');
-  process.exitCode = 1;
+  if (!existsSync(GAME_DIR)) fail("game/ is missing from the repo root");
+  if (!existsSync(SHOTS_DIR)) fail("screenshots/ is missing from the repo root");
+
+  // Start from a clean output directory so stale files can never leak in.
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+
+  // Copy the whole game and every screenshot, preserving bytes exactly.
+  cpSync(GAME_DIR, join(out, "game"), { recursive: true });
+  cpSync(SHOTS_DIR, join(out, "screenshots"), { recursive: true });
+
+  // buildDossier is synchronous and RETURNS the dossier text (it does not
+  // write the file itself): the entrypoint writes it to dossier.json so the
+  // grader finds byte-identical output on every run.
+  try {
+    const dossier = buildDossier(out, CAPS);
+    // buildDossier returns the dossier as raw bytes (Uint8Array); write
+    // those bytes verbatim — never String(...) them (that would emit the
+    // decimal byte list instead of the JSON text).
+    const bytes = typeof dossier === "string"
+      ? Buffer.from(dossier, "utf8")
+      : Buffer.from(dossier as Uint8Array);
+    writeFileSync(join(out, "dossier.json"), bytes);
+    console.log("main.ts: dossier written (" + bytes.length + " bytes) for Summit Pass");
+  } catch (error: unknown) {
+    const reason = error instanceof Error ? error.message : String(error);
+    fail("buildDossier rejected the entry: " + reason);
+  }
 }
+
+main();

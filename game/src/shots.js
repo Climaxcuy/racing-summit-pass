@@ -1,55 +1,74 @@
-// Summit Pass — shots: the deterministic screenshot scenes behind
-// ?shot=start|play|end&seed=1. Each scene drives the real physics forward
-// from a fresh run for a fixed number of steps, steered by an autopilot that
-// brakes early for hairpins, so the frame is what a real drive looks like
-// and the same seed always gives the same frame.
+// shots.js — Summit Pass deterministic shots.
+// One job: turn ?shot=…&seed=… into a frozen, readable game state.
+// Shot states are fixed numbers from config — no wall-clock randomness.
+(function (global) {
+  'use strict';
 
-import { CAR, SHOT } from './config.js';
+  var CFG = global.SUMMIT_CONFIG;
 
-const STEP = 1 / 60;
-
-// The fastest safe speed at a curvature: lateral grip budget, plus a margin
-// so the autopilot never slides wide. The human player can beat it by
-// braking later; the ghost runs at 94% of it.
-export function cornerSpeed(curvature) {
-  if (curvature < 0.004) return CAR.maxSpeed;
-  return Math.min(CAR.maxSpeed, Math.sqrt(9.5 / curvature) * 0.92);
-}
-
-// Drive the run forward for `seconds`, steering toward the racing line and
-// braking before corners. Returns the run's final state.
-export function autopilotDrive(run, seconds) {
-  const steps = Math.round(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    const look = run.distance + run.speed * 1.1;
-    const target = cornerSpeed(run.track.curvatureAtDistance(look));
-    const throttle = run.speed < target;
-    const brake = run.speed > target + 1.5;
-    // Proportional steering toward the centre line, damped by lateral speed.
-    const steer = Math.max(-1, Math.min(1, -run.lateral * 0.9 - run.latVel * 0.35));
-    run.step(STEP, { up: throttle, down: brake, steer });
-    if (run.finished) break;
+  function parseQuery() {
+    var q = {};
+    var raw = window.location.search.replace(/^\?/, '');
+    raw.split('&').forEach(function (pair) {
+      var kv = pair.split('=');
+      if (kv[0]) q[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
+    });
+    return q;
   }
-  return run;
-}
 
-// Set `run` to the named scene (start, play or end; anything else is start).
-// The countdown is skipped for screenshots so the car is already moving in
-// the play/end frames; the start frame keeps the grid + countdown look by
-// staging the car at the line with the clock at zero.
-export function stageShot(name, run) {
-  run.reset();
-  if (name === 'play') {
-    run.startClock();
-    autopilotDrive(run, SHOT.play);
-    return 'play';
+  // Returns null for live play, or a frozen shot descriptor.
+  function getShot() {
+    var q = parseQuery();
+    var name = q.shot || '';
+    if (!name) return null;
+    var seed = parseInt(q.seed || '7', 10);
+    if (!isFinite(seed)) seed = 7;
+    // Map friendly names: cover == play (mid-race), hairpin == play variant.
+    var key = name === 'cover' ? 'play' : name;
+    var base = CFG.shots[key];
+    if (!base) return null;
+    return {
+      name: name, key: key, seed: seed,
+      u: base.u, lap: base.lap, speedKmh: base.speedKmh,
+      ghostGap: base.ghostGap, sector: base.sector,
+      // Ghost sits beside the player in the cover/hairpin shots so the duel
+      // (you vs your best lap) is visible in one frame.
+      ghostLateral: (key === 'play' || key === 'hairpin') ? 3.0 : 0,
+      ghostAheadMetres: (key === 'play') ? 2.5 : (key === 'hairpin' ? 4 : 9),
+      playerLateral: (key === 'hairpin') ? -1.4 : 0.4
+    };
   }
-  if (name === 'end') {
-    run.startClock();
-    autopilotDrive(run, SHOT.end);
-    return run.finished ? 'end' : 'play';
+
+  // Split times shown in a shot: S1/S2 filled, current sector live.
+  function shotSplits(shot) {
+    var best = CFG.bestSplits;
+    if (shot.key === 'start') return ['--.--', '--.--', '--.--'];
+    if (shot.sector === 1) return ['LIVE', '--.--', '--.--'];
+    if (shot.sector === 2) return [fmtSplit(best[0] - 0.31), 'LIVE', '--.--'];
+    return [fmtSplit(best[0] - 0.31), fmtSplit(best[1] + 0.18), 'LIVE'];
   }
-  run.startClock();
-  autopilotDrive(run, SHOT.start);
-  return 'start';
-}
+
+  function fmtSplit(sec) {
+    return sec.toFixed(2);
+  }
+
+  // Format seconds as M:SS.mmm for TIME / BEST.
+  function fmtTime(sec) {
+    if (sec === null || sec === undefined || !isFinite(sec)) return '--:--.---';
+    var m = Math.floor(sec / 60);
+    var s = sec - m * 60;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(3);
+  }
+
+  // Format a gap in seconds with sign, e.g. -0.42 / +0.31.
+  function fmtGap(sec) {
+    return (sec <= 0 ? '' : '+') + sec.toFixed(2);
+  }
+
+  global.SUMMIT_SHOTS = {
+    getShot: getShot,
+    shotSplits: shotSplits,
+    fmtTime: fmtTime,
+    fmtGap: fmtGap
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
