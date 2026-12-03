@@ -11,7 +11,7 @@
 //   screenshots/  01-cover.png … 04-end.png, rendered from this game
 //   vendor/       makefun-game.ts, copied unchanged from the official kit
 //   main.ts       this file
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildDossier } from "./vendor/makefun-game.ts";
@@ -38,8 +38,12 @@ function main(): void {
   if (!existsSync(SHOTS_DIR)) fail("screenshots/ is missing from the repo root");
 
   // Start from a clean output directory so stale files can never leak in.
-  rmSync(out, { recursive: true, force: true });
+  // Clear the directory's contents, never the directory itself: the harness
+  // may hand over a pre-created or mounted output dir that cannot be removed.
   mkdirSync(out, { recursive: true });
+  for (const name of readdirSync(out)) {
+    rmSync(join(out, name), { recursive: true, force: true });
+  }
 
   // Copy the whole game and every screenshot, preserving bytes exactly.
   cpSync(GAME_DIR, join(out, "game"), { recursive: true });
