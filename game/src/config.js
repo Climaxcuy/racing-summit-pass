@@ -1,55 +1,69 @@
-// config.js — Summit Pass: single source of truth for tuning.
-// One job: constants only. No DOM, no three.js, no game state.
-(function (global) {
+// config.js — Summit Pass tuning constants. One job: every number the
+// track, car and HUD agree on, in one place.
+(function () {
   'use strict';
+  var Summit = window.Summit = window.Summit || {};
 
-  var SUMMIT_CONFIG = {
-    title: 'SUMMIT PASS',
-    subtitle: 'Mountain Time Trial',
-    carName: 'SUMMIT GT',
-    ghostName: 'GHOST — BEST LAP',
-    lapsTotal: 3,
-    sectorsTotal: 3,
-    // Speeds are km/h in the HUD; physics works in m/s (divide by 3.6).
-    topSpeedKmh: 224,
-    accelMs2: 15.0,
-    brakeMs2: 27.0,
-    dragPerSec: 0.22,
-    offRoadGrip: 0.55,
-    roadHalfWidth: 4.6,
-    // Hairpin braking: warn this far (metres) before a sharp turn.
-    brakeWarnMetres: 130,
-    // Ghost pace: fraction of the player's target speed on the same bend.
-    ghostPace: 0.985,
-    // Deterministic best-lap splits (seconds) used for the ghost + shot HUD.
-    bestSplits: [38.42, 41.05, 36.88],
-    bestLapTotal: 116.35,
-    // Shot defaults: [u, lap, speedKmh, ghostGapSeconds]
-    shots: {
-      start: { u: 0.015, lap: 1, speedKmh: 0, ghostGap: 0.00, sector: 1 },
-      play: { u: 0.47, lap: 2, speedKmh: 168, ghostGap: -0.42, sector: 2 },
-      hairpin: { u: 0.62, lap: 2, speedKmh: 96, ghostGap: 0.31, sector: 2 },
-      finish: { u: 0.975, lap: 3, speedKmh: 187, ghostGap: -0.87, sector: 3 },
-      end: { u: 0.999, lap: 3, speedKmh: 0, ghostGap: -1.24, sector: 3 }
-    },
-    palette: {
-      skyTop: '#2b3a6e',
-      skyMid: '#e8804f',
-      skyLow: '#f7b267',
-      fog: '#e08a52',
-      rock: '#8a7f78',
-      rockDark: '#5d564f',
-      pine: '#1d5c33',
-      pineDark: '#14401f',
-      trunk: '#5a3d24',
-      asphalt: '#3a3a40',
-      asphaltEdge: '#f5f0e1',
-      playerRed: '#d21f2b',
-      ghostCyan: '#37e0e6',
-      accentAmber: '#ffb02e',
-      hudBg: 'rgba(12,14,22,0.72)'
-    }
+  Summit.CONFIG = {
+    laps: 3,
+    roadHalfWidth: 5.2,
+    // Track control points: x, z, elevation. A mountain loop: the summit
+    // plateau (start/finish) drops into the valley, then switchbacks back
+    // up through six hairpins to the top.
+    controlPoints: [
+      [0, 0, 120], [120, -40, 108], [220, 60, 88], [260, 220, 62],
+      [180, 380, 48], [40, 420, 44], [-60, 300, 52], [-180, 380, 66],
+      [-260, 260, 80], [-220, 80, 96], [-120, -40, 110], [-40, -180, 96],
+      [80, -260, 78], [220, -220, 92], [280, -120, 112], [160, -80, 118]
+    ],
+    // Hairpin markers: progress (0..1) along the loop + display name.
+    hairpins: [
+      { s: 0.16, name: 'HAIRPIN 1' }, { s: 0.30, name: 'HAIRPIN 2' },
+      { s: 0.44, name: 'HAIRPIN 3' }, { s: 0.58, name: 'HAIRPIN 4' },
+      { s: 0.74, name: 'HAIRPIN 5' }, { s: 0.88, name: 'HAIRPIN 6' }
+    ],
+    sectors: [
+      { name: 'SUMMIT DROP', from: 0.00, to: 0.33 },
+      { name: 'VALLEY CLIMB', from: 0.33, to: 0.66 },
+      { name: 'RIDGE RUN', from: 0.66, to: 1.00 }
+    ],
+    bestLapSeconds: 116.350,   // ghost best lap: 1:56.350
+    bestSplits: [38.11, 37.62, 40.62],
+    playerTopSpeed: 52.5,      // m/s ~ 189 km/h on the summit straight
+    cornerSpeed: 17.0,         // m/s ~ 61 km/h in the tightest hairpin
+    accel: 11.0,
+    brake: 26.0,
+    offRoadSlow: 0.55,
+    ghostGapSeconds: 0.42,     // ghost sits 0.42s ahead of the player
+    rivals: [
+      { name: 'MARLOWE', car: 'RIDGE GT', color: 0xe8862e, gap: 1.18 },
+      { name: 'VEX', car: 'PEAK S', color: 0x2e6fe8, gap: 2.05 }
+    ],
+    ghost: { name: 'KESTREL', color: 0x2fa8a0 },
+    player: { name: 'SUMMIT GT', color: 0xd21f2b },
+    seed: 7
   };
 
-  global.SUMMIT_CONFIG = SUMMIT_CONFIG;
-})(typeof window !== 'undefined' ? window : globalThis);
+  // Deterministic RNG (mulberry32) — same seed, same mountain every run.
+  Summit.rng = function (seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  Summit.clamp = function (v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  Summit.lerp = function (a, b, t) { return a + (b - a) * t; };
+  Summit.wrap01 = function (v) { v = v % 1; return v < 0 ? v + 1 : v; };
+  Summit.formatRaceTime = function (sec) {
+    var m = Math.floor(sec / 60), s = sec - m * 60;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(2);
+  };
+  Summit.formatLapTime = function (sec) {
+    var m = Math.floor(sec / 60), s = sec - m * 60;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(3);
+  };
+})();

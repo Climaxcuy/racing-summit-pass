@@ -1,360 +1,338 @@
-// track.js — Summit Pass mountain loop: centreline, road ribbon, scenery.
-// One job: build the world geometry from control points + a seeded RNG.
-// No input, no HUD, no game loop.
-(function (global) {
+// track.js — Summit Pass mountain loop. One job: build the road ribbon,
+// the valley scenery (peaks, pines, rocks, fog, tunnel, finish gantry)
+// and answer "where is progress s?" for cars, camera and minimap.
+(function () {
   'use strict';
+  var Summit = window.Summit;
+  var CFG = Summit.CONFIG;
 
-  var CFG = global.SUMMIT_CONFIG;
-
-  // Seeded RNG (mulberry32) — deterministic scenery for every seed.
-  function mulberry32(seed) {
-    var a = seed >>> 0;
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      var t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  // Mountain-pass loop: 15 control points, 6 hairpins, climbing then descending.
-  // x/z = plan view (metres), y = altitude. Closed Catmull-Rom loop.
-  var CONTROL_POINTS = [
-    [0, 0, 0],
-    [75, 6, -35],
-    [125, 14, -5],
-    [120, 24, 55],
-    [65, 32, 75],
-    [5, 40, 60],
-    [-45, 48, 90],
-    [-100, 56, 55],
-    [-120, 64, -5],
-    [-95, 72, -60],
-    [-35, 80, -80],
-    [30, 86, -70],
-    [85, 80, -45],
-    [95, 55, 5],
-    [55, 25, 30]
-  ];
-
-  // Hairpin turn centres (curve parameter u, name, tightness 0..1).
-  var HAIRPINS = [
-    { u: 0.16, name: 'HAIRPIN 1', tight: 0.9 },
-    { u: 0.30, name: 'HAIRPIN 2', tight: 0.85 },
-    { u: 0.44, name: 'HAIRPIN 3', tight: 1.0 },
-    { u: 0.58, name: 'HAIRPIN 4', tight: 0.9 },
-    { u: 0.72, name: 'HAIRPIN 5', tight: 0.8 },
-    { u: 0.86, name: 'HAIRPIN 6', tight: 0.95 }
-  ];
-
-  function makeCurve(THREE) {
-    var pts = CONTROL_POINTS.map(function (p) {
-      return new THREE.Vector3(p[0], p[1], p[2]);
-    });
-    return new THREE.CatmullRomCurve3(pts, true, 'centripetal', 0.5);
-  }
-
-  function canvasTexture(w, h, draw) {
-    var c = document.createElement('canvas');
-    c.width = w; c.height = h;
-    draw(c.getContext('2d'), w, h);
-    var t = new THREE.CanvasTexture(c);
-    t.anisotropy = 4;
-    return t;
-  }
-
-  function checkerTexture(THREE) {
-    return canvasTexture(128, 32, function (g, w, h) {
-      var s = 16;
-      for (var y = 0; y < h / s; y++) {
-        for (var x = 0; x < w / s; x++) {
-          g.fillStyle = (x + y) % 2 ? '#111111' : '#f5f0e1';
-          g.fillRect(x * s, y * s, s, s);
-        }
-      }
-    });
-  }
-
-  function textTexture(THREE, text, sub, bg, fg) {
-    return canvasTexture(512, 128, function (g, w, h) {
-      g.fillStyle = bg; g.fillRect(0, 0, w, h);
-      g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
-      g.font = 'bold 56px Arial, sans-serif';
-      g.fillText(text, w / 2, sub ? 48 : 64);
-      if (sub) {
-        g.font = 'bold 28px Arial, sans-serif';
-        g.fillText(sub, w / 2, 100);
-      }
-    });
-  }
-
-  // Sample the curve into a lookup table: point, tangent, curvature, distance.
-  function sampleCurve(curve, count) {
-    var pts = curve.getSpacedPoints(count);
-    var samples = [];
-    var dist = 0;
-    for (var i = 0; i <= count; i++) {
-      var p = pts[i % count];
-      var pNext = pts[(i + 1) % count];
-      var pPrev = pts[(i - 1 + count) % count];
-      var tan = new THREE.Vector3().subVectors(pNext, pPrev).normalize();
-      var tanNext = new THREE.Vector3().subVectors(pts[(i + 2) % count], p).normalize();
-      var turn = tan.angleTo(tanNext);
-      var segLen = p.distanceTo(pNext);
-      if (i > 0) dist += p.distanceTo(pts[i - 1]);
-      samples.push({ point: p.clone(), tangent: tan, turn: turn, dist: dist });
+  Summit.Track = function (scene) {
+    var curve = new THREE.CatmullRomCurve3(
+      CFG.controlPoints.map(function (p) {
+        return new THREE.Vector3(p[0], p[2], p[1]);
+      }),
+      true, 'catmullrom', 0.35
+    );
+    var length = curve.getLength();
+    var SAMPLES = 720;
+    this.curve = curve;
+    this.length = length;
+    this.samples = SAMPLES;
+    var pts = curve.getSpacedPoints(SAMPLES);
+    var tangents = [];
+    for (var i = 0; i <= SAMPLES; i++) {
+      tangents.push(curve.getTangentAt(i / SAMPLES));
     }
-    var total = dist + pts[count - 1].distanceTo(pts[0]);
-    return { samples: samples, length: total };
-  }
+    // Curvature per sample (angle change between neighbours) — drives the
+    // autopilot speed profile and the brake boards.
+    var curvature = [];
+    for (var j = 0; j <= SAMPLES; j++) {
+      var a = tangents[Math.max(0, j - 3)], b = tangents[Math.min(SAMPLES, j + 3)];
+      curvature.push(a.angleTo(b));
+    }
 
-  function pointAt(table, u) {
-    var n = table.samples.length - 1;
-    var f = ((u % 1) + 1) % 1 * n;
-    var i = Math.floor(f);
-    var t = f - i;
-    var a = table.samples[i];
-    var b = table.samples[Math.min(i + 1, n)];
-    return {
-      point: a.point.clone().lerp(b.point, t),
-      tangent: a.tangent.clone().lerp(b.tangent, t).normalize(),
-      turn: a.turn + (b.turn - a.turn) * t,
-      dist: a.dist + (b.dist - a.dist) * t
-    };
-  }
+    function sideAt(i) {
+      var t = tangents[i];
+      var s = new THREE.Vector3(-t.z, 0, t.x);
+      if (s.lengthSq() < 1e-6) s.set(1, 0, 0);
+      return s.normalize();
+    }
 
-  function buildTrack(THREE, scene, seed) {
-    var rng = mulberry32(seed || 7);
-    var curve = makeCurve(THREE);
-    var table = sampleCurve(curve, 600);
-    var group = new THREE.Group();
-    group.name = 'summit-track';
-
-    // --- Road ribbon -------------------------------------------------------
+    // --- road ribbon -------------------------------------------------
     var hw = CFG.roadHalfWidth;
-    var pos = [];
-    var idx = [];
-    var n = table.samples.length - 1;
-    for (var i = 0; i <= n; i++) {
-      var s = table.samples[i];
-      var side = new THREE.Vector3(-s.tangent.z, 0, s.tangent.x).normalize();
-      var l = s.point.clone().addScaledVector(side, -hw);
-      var r = s.point.clone().addScaledVector(side, hw);
-      l.y += 0.05; r.y += 0.05;
-      pos.push(l.x, l.y, l.z, r.x, r.y, r.z);
-      if (i < n) {
-        var a = i * 2;
-        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    var pos = [], idx = [], uv = [];
+    for (var k = 0; k <= SAMPLES; k++) {
+      var p = pts[k], sd = sideAt(k);
+      pos.push(p.x - sd.x * hw, p.y + 0.05, p.z - sd.z * hw);
+      pos.push(p.x + sd.x * hw, p.y + 0.05, p.z + sd.z * hw);
+      uv.push(0, k / 24, 1, k / 24);
+      if (k < SAMPLES) {
+        var a0 = k * 2;
+        idx.push(a0, a0 + 1, a0 + 2, a0 + 1, a0 + 3, a0 + 2);
       }
     }
     var roadGeo = new THREE.BufferGeometry();
     roadGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    roadGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     roadGeo.setIndex(idx);
     roadGeo.computeVertexNormals();
-    var road = new THREE.Mesh(roadGeo, new THREE.MeshLambertMaterial({ color: 0x46464e }));
-    group.add(road);
+    var road = new THREE.Mesh(roadGeo, new THREE.MeshLambertMaterial({ color: 0x35353f }));
+    scene.add(road);
 
-    // --- Shoulder: wide rock shelf under the road so the pass never floats --
-    var shPos = [];
-    var shIdx = [];
-    for (var si = 0; si <= n; si++) {
-      var ss = table.samples[si];
-      var sd = new THREE.Vector3(-ss.tangent.z, 0, ss.tangent.x).normalize();
-      var sl = ss.point.clone().addScaledVector(sd, -(hw + 7));
-      var sr = ss.point.clone().addScaledVector(sd, hw + 7);
-      sl.y -= 0.55; sr.y -= 0.55;
-      shPos.push(sl.x, sl.y, sl.z, sr.x, sr.y, sr.z);
-      if (si < n) { var sa = si * 2; shIdx.push(sa, sa + 1, sa + 2, sa + 1, sa + 3, sa + 2); }
-    }
-    var shGeo = new THREE.BufferGeometry();
-    shGeo.setAttribute('position', new THREE.Float32BufferAttribute(shPos, 3));
-    shGeo.setIndex(shIdx);
-    shGeo.computeVertexNormals();
-    group.add(new THREE.Mesh(shGeo, new THREE.MeshLambertMaterial({ color: 0x6d6156 })) );
-
-    // --- Centre dashes -----------------------------------------------------
-    var dashGeo = new THREE.BoxGeometry(0.35, 0.06, 3.2);
-    var dashMat = new THREE.MeshLambertMaterial({ color: 0xf5f0e1 });
-    var dashes = new THREE.InstancedMesh(dashGeo, dashMat, 120);
-    var m4 = new THREE.Matrix4();
-    var q = new THREE.Quaternion();
-    var up = new THREE.Vector3(0, 1, 0);
-    for (var d = 0; d < 120; d++) {
-      var at = pointAt(table, d / 120);
-      var look = new THREE.Matrix4().lookAt(at.point, at.point.clone().add(at.tangent), up);
-      q.setFromRotationMatrix(look);
-      m4.compose(new THREE.Vector3(at.point.x, at.point.y + 0.08, at.point.z), q, new THREE.Vector3(1, 1, 1));
-      dashes.setMatrixAt(d, m4);
-    }
-    group.add(dashes);
-
-    // --- Edge lines (amber, both sides) ------------------------------------
-    [-1, 1].forEach(function (sideSign) {
-      var epos = [];
-      var eidx = [];
-      for (var j = 0; j <= n; j++) {
-        var ss = table.samples[j];
-        var sideV = new THREE.Vector3(-ss.tangent.z, 0, ss.tangent.x).normalize();
-        var c = ss.point.clone().addScaledVector(sideV, sideSign * (hw - 0.25));
-        var o = ss.point.clone().addScaledVector(sideV, sideSign * hw);
-        c.y += 0.07; o.y += 0.07;
-        epos.push(c.x, c.y, c.z, o.x, o.y, o.z);
-        if (j < n) { var b = j * 2; eidx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2); }
+    // Edge lines: thin ribbons just above the asphalt.
+    function edgeLine(sign, color) {
+      var ep = [], ei = [];
+      for (var n = 0; n <= SAMPLES; n++) {
+        var q = pts[n], s2 = sideAt(n);
+        var w0 = hw - 0.55, w1 = hw - 0.15;
+        ep.push(q.x + s2.x * sign * w0, q.y + 0.09, q.z + s2.z * sign * w0);
+        ep.push(q.x + s2.x * sign * w1, q.y + 0.09, q.z + s2.z * sign * w1);
+        if (n < SAMPLES) { var b0 = n * 2; ei.push(b0, b0 + 1, b0 + 2, b0 + 1, b0 + 3, b0 + 2); }
       }
-      var eg = new THREE.BufferGeometry();
-      eg.setAttribute('position', new THREE.Float32BufferAttribute(epos, 3));
-      eg.setIndex(eidx);
-      eg.computeVertexNormals();
-      group.add(new THREE.Mesh(eg, new THREE.MeshLambertMaterial({ color: 0xffb02e })));
-    });
-
-    // --- Start / finish gantry ---------------------------------------------
-    var start = pointAt(table, 0);
-    var side0 = new THREE.Vector3(-start.tangent.z, 0, start.tangent.x).normalize();
-    var gantry = new THREE.Group();
-    var postGeo = new THREE.BoxGeometry(0.7, 7.5, 0.7);
-    var postMat = new THREE.MeshLambertMaterial({ color: 0x22242e });
-    [-1, 1].forEach(function (sgn) {
-      var post = new THREE.Mesh(postGeo, postMat);
-      post.position.copy(start.point).addScaledVector(side0, sgn * (hw + 0.8));
-      post.position.y = start.point.y + 3.75;
-      gantry.add(post);
-    });
-    var banner = new THREE.Mesh(
-      new THREE.PlaneGeometry((hw + 1.6) * 2, 1.7),
-      new THREE.MeshBasicMaterial({ map: checkerTexture(THREE), side: THREE.DoubleSide })
-    );
-    banner.position.set(start.point.x, start.point.y + 6.6, start.point.z);
-    banner.lookAt(start.point.clone().add(start.tangent).add(new THREE.Vector3(0, 6.6, 0)));
-    gantry.add(banner);
-    var titleBoard = new THREE.Mesh(
-      new THREE.PlaneGeometry(11, 2.75),
-      new THREE.MeshBasicMaterial({ map: textTexture(THREE, 'SUMMIT PASS', 'FINISH  •  3 LAPS', '#14161f', '#ffb02e'), side: THREE.DoubleSide })
-    );
-    titleBoard.position.set(start.point.x, start.point.y + 9.2, start.point.z);
-    // Face the oncoming cars (approach side), so the text reads correctly.
-    titleBoard.lookAt(start.point.clone().sub(start.tangent).add(new THREE.Vector3(0, 9.2, 0)));
-    gantry.add(titleBoard);
-    group.add(gantry);
-
-    // --- Hairpin chevron + brake boards ------------------------------------
-    HAIRPINS.forEach(function (hp, hi) {
-      var at = pointAt(table, hp.u);
-      var sd = new THREE.Vector3(-at.tangent.z, 0, at.tangent.x).normalize();
-      var chevron = new THREE.Mesh(
-        new THREE.PlaneGeometry(4.4, 1.5),
-        new THREE.MeshBasicMaterial({ map: textTexture(THREE, '« « «', hp.name, '#d21f2b', '#ffffff'), side: THREE.DoubleSide })
-      );
-      chevron.position.copy(at.point).addScaledVector(sd, hw + 2.2);
-      chevron.position.y = at.point.y + 1.6;
-      chevron.lookAt(at.point.clone().sub(at.tangent).add(new THREE.Vector3(0, 1.6, 0)));
-      group.add(chevron);
-      // Brake boards 3-2-1 on the approach, 40/25/12 m before the turn.
-      [40, 25, 12].forEach(function (metres, bi) {
-        var bu = hp.u - metres / table.length;
-        var bat = pointAt(table, bu);
-        var bsd = new THREE.Vector3(-bat.tangent.z, 0, bat.tangent.x).normalize();
-        var board = new THREE.Mesh(
-          new THREE.PlaneGeometry(1.5, 1.5),
-          new THREE.MeshBasicMaterial({ map: textTexture(THREE, String(3 - bi), '', '#f5f0e1', '#14161f'), side: THREE.DoubleSide })
-        );
-        board.position.copy(bat.point).addScaledVector(bsd, -(hw + 1.6));
-        board.position.y = bat.point.y + 1.4;
-        board.lookAt(bat.point.clone().sub(bat.tangent).add(new THREE.Vector3(0, 1.4, 0)));
-        group.add(board);
-      });
-    });
-
-    // --- Valley floor (big low-poly ground disc) ---------------------------
-    var ground = new THREE.Mesh(
-      new THREE.CircleGeometry(420, 24),
-      new THREE.MeshLambertMaterial({ color: 0x6d7a52 })
-    );
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -2;
-    group.add(ground);
-
-    // --- Mountain cones ringing the pass -----------------------------------
-    var mountainMat = new THREE.MeshLambertMaterial({ color: 0x8a7f78, flatShading: true });
-    var mountainMat2 = new THREE.MeshLambertMaterial({ color: 0x5d564f, flatShading: true });
-    for (var mi = 0; mi < 14; mi++) {
-      var ang = (mi / 14) * Math.PI * 2 + rng() * 0.3;
-      var rad = 260 + rng() * 130;
-      var hgt = 90 + rng() * 110;
-      var baseR = 55 + rng() * 45;
-      var cone = new THREE.Mesh(new THREE.ConeGeometry(baseR, hgt, 5), mi % 2 ? mountainMat : mountainMat2);
-      cone.position.set(Math.cos(ang) * rad, hgt / 2 - 4, Math.sin(ang) * rad);
-      cone.rotation.y = rng() * Math.PI;
-      group.add(cone);
-      // Snow cap: radius matched to the cone's radius at that height so it
-      // sits ON the peak instead of floating above it.
-      var cap = new THREE.Mesh(
-        new THREE.ConeGeometry(baseR * 0.22, hgt * 0.2, 5),
-        new THREE.MeshLambertMaterial({ color: 0xf2ede2, flatShading: true })
-      );
-      cap.position.set(cone.position.x, hgt - 4 - hgt * 0.1 + 0.5, cone.position.z);
-      cap.rotation.y = cone.rotation.y;
-      group.add(cap);
+      var g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(ep, 3));
+      g.setIndex(ei); g.computeVertexNormals();
+      scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: color })));
     }
+    edgeLine(-1, 0xf5c542); // left: amber
+    edgeLine(1, 0xe8e8e8);  // right: white
 
-    // --- Pine trees (instanced, seeded, kept off the road) -----------------
-    var treeCount = 150;
-    var trunkGeo = new THREE.CylinderGeometry(0.22, 0.34, 1.6, 5);
-    var coneGeo = new THREE.ConeGeometry(1.7, 4.6, 6);
-    var trunkMesh = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x5a3d24 }), treeCount);
-    var pineMesh = new THREE.InstancedMesh(coneGeo, new THREE.MeshLambertMaterial({ color: 0x2e7d46, flatShading: true }), treeCount);
-    var placed = 0;
-    var guard = 0;
-    var dummy = new THREE.Object3D();
-    while (placed < treeCount && guard++ < 4000) {
-      var tx = (rng() - 0.5) * 340;
-      var tz = (rng() - 0.5) * 300;
-      // Keep off the road: nearest sample must be > 13 m away.
-      var near = false;
-      for (var k = 0; k < table.samples.length; k += 12) {
-        var sp = table.samples[k].point;
-        var dx = sp.x - tx, dz = sp.z - tz;
-        if (dx * dx + dz * dz < 169) { near = true; break; }
+    // Centre dashes.
+    var dashGeo = new THREE.BoxGeometry(0.35, 0.04, 4.5);
+    var dashMat = new THREE.MeshBasicMaterial({ color: 0xf2f2e8 });
+    var dashCount = Math.floor(SAMPLES / 12);
+    var dashes = new THREE.InstancedMesh(dashGeo, dashMat, dashCount);
+    var m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0);
+    var di = 0;
+    for (var d = 0; d < SAMPLES; d += 12) {
+      var dp = pts[d], dt = tangents[d];
+      var yaw = Math.atan2(dt.x, dt.z);
+      q4.setFromAxisAngle(up, yaw);
+      m4.compose(new THREE.Vector3(dp.x, dp.y + 0.08, dp.z), q4, new THREE.Vector3(1, 1, 1));
+      dashes.setMatrixAt(di++, m4);
+    }
+    dashes.count = di;
+    scene.add(dashes);
+
+    // Guard posts on the outside of sharp corners.
+    var postGeo = new THREE.BoxGeometry(0.22, 1.1, 0.22);
+    var postMat = new THREE.MeshLambertMaterial({ color: 0xd8d8d8 });
+    var posts = [];
+    for (var pi = 0; pi <= SAMPLES; pi += 6) {
+      if (curvature[pi] > 0.055) {
+        var pp = pts[pi], ps = sideAt(pi);
+        var turn = tangents[Math.min(SAMPLES, pi + 4)].clone()
+          .cross(tangents[Math.max(0, pi - 4)]).y;
+        var sign = turn > 0 ? 1 : -1;
+        posts.push([pp.x + ps.x * sign * (hw + 0.7), pp.y + 0.55, pp.z + ps.z * sign * (hw + 0.7)]);
       }
-      if (near) continue;
-      var ty = -1 + rng() * 30;
-      var sc = 0.8 + rng() * 1.1;
-      dummy.position.set(tx, ty + 0.8 * sc, tz);
-      dummy.scale.setScalar(sc);
-      dummy.rotation.y = rng() * Math.PI * 2;
-      dummy.updateMatrix();
-      trunkMesh.setMatrixAt(placed, dummy.matrix);
-      dummy.position.y = ty + (0.8 + 2.2) * sc;
-      dummy.updateMatrix();
-      pineMesh.setMatrixAt(placed, dummy.matrix);
+    }
+    var postMesh = new THREE.InstancedMesh(postGeo, postMat, Math.max(1, posts.length));
+    posts.forEach(function (pp, n) {
+      m4.compose(new THREE.Vector3(pp[0], pp[1], pp[2]), q4.identity(), new THREE.Vector3(1, 1, 1));
+      postMesh.setMatrixAt(n, m4);
+    });
+    postMesh.count = posts.length;
+    scene.add(postMesh);
+
+    // --- valley floor, sky dome, sun --------------------------------
+    var floor = new THREE.Mesh(
+      new THREE.CircleGeometry(950, 48),
+      new THREE.MeshLambertMaterial({ color: 0x3d4a2e })
+    );
+    floor.rotation.x = -Math.PI / 2; floor.position.y = 18;
+    scene.add(floor);
+
+    var skyGeo = new THREE.SphereGeometry(1400, 24, 14);
+    var skyCols = [];
+    var top = new THREE.Color(0x241a4d), mid = new THREE.Color(0x6b3a6e), hor = new THREE.Color(0xff9a5c);
+    var sp = skyGeo.attributes.position;
+    for (var si = 0; si < sp.count; si++) {
+      var yy = sp.getY(si) / 1400;
+      var c = yy > 0.45 ? top.clone().lerp(mid, 1 - (yy - 0.45) / 0.55)
+        : (yy > 0.02 ? mid.clone().lerp(hor, 1 - (yy - 0.02) / 0.43) : hor.clone());
+      skyCols.push(c.r, c.g, c.b);
+    }
+    skyGeo.setAttribute('color', new THREE.Float32BufferAttribute(skyCols, 3));
+    var sky = new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({
+      vertexColors: true, side: THREE.BackSide, fog: false
+    }));
+    scene.add(sky);
+
+    var sun = new THREE.Mesh(
+      new THREE.CircleGeometry(46, 32),
+      new THREE.MeshBasicMaterial({ color: 0xffd27a, fog: false })
+    );
+    sun.position.set(-620, 150, -980); sun.lookAt(0, 60, 0);
+    scene.add(sun);
+
+    // --- peaks, pines, rocks (seeded, deterministic) -----------------
+    var rand = Summit.rng(CFG.seed);
+    var peakMat = new THREE.MeshLambertMaterial({ color: 0x8a5a3c, flatShading: true });
+    var peakMat2 = new THREE.MeshLambertMaterial({ color: 0x6e4a5e, flatShading: true });
+    var snowMat = new THREE.MeshLambertMaterial({ color: 0xf2ead8, flatShading: true });
+    var peakSpots = [
+      [-420, -520, 300, 260], [520, -420, 340, 300], [640, 260, 300, 250],
+      [-560, 420, 360, 300], [120, 640, 320, 280], [-160, -640, 380, 320],
+      [760, -60, 260, 220], [-720, -140, 280, 240]
+    ];
+    peakSpots.forEach(function (pk, n) {
+      var h = pk[2];
+      var cone = new THREE.Mesh(new THREE.ConeGeometry(pk[3] * 0.62, h, 7),
+        n % 2 ? peakMat2 : peakMat);
+      cone.position.set(pk[0], 18 + h / 2 - 30, pk[1]);
+      scene.add(cone);
+      var cap = new THREE.Mesh(new THREE.ConeGeometry(pk[3] * 0.62 * 0.34, h * 0.30, 7), snowMat);
+      cap.position.set(pk[0], 18 + h - 30 - h * 0.15, pk[1]);
+      scene.add(cap);
+    });
+
+    function farFromRoad(x, z) {
+      for (var f = 0; f <= SAMPLES; f += 8) {
+        var dx = pts[f].x - x, dz = pts[f].z - z;
+        if (dx * dx + dz * dz < 26 * 26) return false;
+      }
+      return true;
+    }
+    var trunkGeo = new THREE.CylinderGeometry(0.35, 0.5, 2.4, 5);
+    var trunkMat = new THREE.MeshLambertMaterial({ color: 0x4a3220 });
+    var pineGeo = new THREE.ConeGeometry(2.4, 7.5, 6);
+    var pineMat = new THREE.MeshLambertMaterial({ color: 0x1e4d2a, flatShading: true });
+    var trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, 150);
+    var pines = new THREE.InstancedMesh(pineGeo, pineMat, 150);
+    var placed = 0, guard = 0;
+    while (placed < 150 && guard++ < 3000) {
+      var tx = (rand() - 0.5) * 1100, tz = (rand() - 0.5) * 1100;
+      if (!farFromRoad(tx, tz)) continue;
+      var ty = 19 + rand() * 8, sc = 0.8 + rand() * 1.1;
+      q4.identity();
+      m4.compose(new THREE.Vector3(tx, ty + 1.2 * sc, tz), q4, new THREE.Vector3(sc, sc, sc));
+      trunks.setMatrixAt(placed, m4);
+      m4.compose(new THREE.Vector3(tx, ty + (2.4 + 3.4) * sc, tz), q4, new THREE.Vector3(sc, sc, sc));
+      pines.setMatrixAt(placed, m4);
       placed++;
     }
-    trunkMesh.count = placed;
-    pineMesh.count = placed;
-    group.add(trunkMesh);
-    group.add(pineMesh);
+    trunks.count = placed; pines.count = placed;
+    scene.add(trunks); scene.add(pines);
 
-    // --- Valley fog is scene-level (render.js), this is the roadside rock --
-    var rockMat = new THREE.MeshLambertMaterial({ color: 0x7d746c, flatShading: true });
-    for (var ri = 0; ri < 18; ri++) {
-      var rat = pointAt(table, rng());
-      var rsd = new THREE.Vector3(-rat.tangent.z, 0, rat.tangent.x).normalize();
-      var rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1.2 + rng() * 2.2, 0), rockMat);
-      rock.position.copy(rat.point).addScaledVector(rsd, (rng() > 0.5 ? 1 : -1) * (hw + 2.5 + rng() * 3.5));
-      rock.position.y = rat.point.y - 0.2;
-      rock.rotation.set(rng() * 3, rng() * 3, rng() * 3);
-      group.add(rock);
+    var rockGeo = new THREE.DodecahedronGeometry(2.2, 0);
+    var rockMat = new THREE.MeshLambertMaterial({ color: 0x6b5a52, flatShading: true });
+    var rocks = new THREE.InstancedMesh(rockGeo, rockMat, 70);
+    var rp = 0; guard = 0;
+    while (rp < 70 && guard++ < 2000) {
+      var rx = (rand() - 0.5) * 900, rz = (rand() - 0.5) * 900;
+      if (!farFromRoad(rx, rz)) continue;
+      var rs = 0.7 + rand() * 2.0;
+      q4.setFromEuler(new THREE.Euler(rand() * 3, rand() * 3, rand() * 3));
+      m4.compose(new THREE.Vector3(rx, 20 + rand() * 6, rz), q4, new THREE.Vector3(rs, rs * 0.7, rs));
+      rocks.setMatrixAt(rp++, m4);
     }
+    rocks.count = rp;
+    scene.add(rocks);
 
-    scene.add(group);
-    return { curve: curve, table: table, length: table.length, group: group, hairpins: HAIRPINS };
-  }
+    // --- tunnel arch (rock cut) near s = 0.52 ------------------------
+    var tunnelAt = this.pointAt(0.52);
+    var tunTan = this.tangentAt(0.52);
+    var tunSide = new THREE.Vector3(-tunTan.z, 0, tunTan.x).normalize();
+    var rockCut = new THREE.MeshLambertMaterial({ color: 0x5a4a44, flatShading: true });
+    function tunBlock(w, h, d, off) {
+      var b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), rockCut);
+      var yaw = Math.atan2(tunTan.x, tunTan.z);
+      b.position.set(
+        tunnelAt.x + tunSide.x * off, tunnelAt.y + h / 2, tunnelAt.z + tunSide.z * off);
+      b.rotation.y = yaw;
+      scene.add(b);
+    }
+    tunBlock(2.2, 9, 7, -(hw + 1.1));
+    tunBlock(2.2, 9, 7, hw + 1.1);
+    var topSlab = new THREE.Mesh(new THREE.BoxGeometry((hw + 1.1) * 2 + 2.2, 2.4, 7), rockCut);
+    topSlab.position.set(tunnelAt.x, tunnelAt.y + 9.6, tunnelAt.z);
+    topSlab.rotation.y = Math.atan2(tunTan.x, tunTan.z);
+    scene.add(topSlab);
 
-  global.SUMMIT_TRACK = {
-    buildTrack: buildTrack,
-    pointAt: pointAt,
-    mulberry32: mulberry32,
-    CONTROL_POINTS: CONTROL_POINTS,
-    HAIRPINS: HAIRPINS
+    // --- finish gantry at s = 0 (checkered + FINISH) -----------------
+    function textTexture(lines, w, h, bg, fg, font) {
+      var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      var cx = cv.getContext('2d');
+      cx.fillStyle = bg; cx.fillRect(0, 0, w, h);
+      cx.fillStyle = fg; cx.font = font; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+      lines.forEach(function (ln, i) {
+        cx.fillText(ln, w / 2, h * (i + 0.5) / lines.length);
+      });
+      var tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+    function checkerTexture() {
+      var cv = document.createElement('canvas'); cv.width = 256; cv.height = 32;
+      var cx = cv.getContext('2d');
+      for (var y = 0; y < 4; y++) for (var x = 0; x < 32; x++) {
+        cx.fillStyle = (x + y) % 2 ? '#111' : '#fff';
+        cx.fillRect(x * 8, y * 8, 8, 8);
+      }
+      var tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+    var g0 = this.pointAt(0);
+    var gTan = this.tangentAt(0);
+    var gSide = new THREE.Vector3(-gTan.z, 0, gTan.x).normalize();
+    var gYaw = Math.atan2(gTan.x, gTan.z);
+    var poleMat = new THREE.MeshLambertMaterial({ color: 0x222226 });
+    [-1, 1].forEach(function (sgn) {
+      var pole = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 8.5, 8), poleMat);
+      pole.position.set(g0.x + gSide.x * sgn * (hw + 1.2), g0.y + 4.25, g0.z + gSide.z * sgn * (hw + 1.2));
+      scene.add(pole);
+    });
+    var beam = new THREE.Mesh(new THREE.BoxGeometry((hw + 1.2) * 2 + 0.7, 1.7, 0.5),
+      new THREE.MeshBasicMaterial({ map: checkerTexture() }));
+    beam.position.set(g0.x, g0.y + 7.6, g0.z); beam.rotation.y = gYaw;
+    scene.add(beam);
+    var board = new THREE.Mesh(new THREE.PlaneGeometry(9, 2.4),
+      new THREE.MeshBasicMaterial({
+        map: textTexture(['FINISH'], 512, 128, '#c8102e', '#ffffff', '900 84px Arial'),
+        side: THREE.DoubleSide
+      }));
+    board.position.set(g0.x, g0.y + 10.4, g0.z); board.rotation.y = gYaw + Math.PI;
+    scene.add(board);
+    // Chequered start line painted on the asphalt.
+    var lineGeo = new THREE.PlaneGeometry(hw * 2, 2.2);
+    var line = new THREE.Mesh(lineGeo, new THREE.MeshBasicMaterial({ map: checkerTexture() }));
+    line.rotation.x = -Math.PI / 2; line.rotation.z = gYaw;
+    line.position.set(g0.x, g0.y + 0.12, g0.z);
+    scene.add(line);
+
+    // Brake boards 3-2-1 before the sharpest hairpin (s = 0.74).
+    [0.70, 0.715, 0.73].forEach(function (s, i) {
+      var bp = this.pointAt(s), bt = this.tangentAt(s);
+      var bs = new THREE.Vector3(-bt.z, 0, bt.x).normalize();
+      var brd = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 2.6),
+        new THREE.MeshBasicMaterial({
+          map: textTexture([String(3 - i)], 128, 128, '#ffb02e', '#111111', '900 84px Arial'),
+          side: THREE.DoubleSide
+        }));
+      brd.position.set(bp.x + bs.x * (hw + 2.2), bp.y + 2.2, bp.z + bs.z * (hw + 2.2));
+      brd.rotation.y = Math.atan2(bt.x, bt.z);
+      scene.add(brd);
+    }, this);
+
+    this.points = pts;
+    this.tangents = tangents;
+    this.curvature = curvature;
   };
-})(typeof window !== 'undefined' ? window : globalThis);
+
+  Summit.Track.prototype.pointAt = function (s) {
+    return this.curve.getPointAt(Summit.wrap01(s));
+  };
+  Summit.Track.prototype.tangentAt = function (s) {
+    return this.curve.getTangentAt(Summit.wrap01(s));
+  };
+  Summit.Track.prototype.curvatureAt = function (s) {
+    var i = Math.round(Summit.wrap01(s) * this.samples);
+    return this.curvature[Math.min(this.samples, i)];
+  };
+  // Target speed (m/s) from road curvature ahead — slow for hairpins.
+  Summit.Track.prototype.targetSpeedAt = function (s) {
+    var c = 0;
+    for (var k = 0; k < 5; k++) c = Math.max(c, this.curvatureAt(s + k * 0.004));
+    var t = Summit.clamp(1 - c / 0.16, 0, 1);
+    return Summit.lerp(CFG.cornerSpeed, CFG.playerTopSpeed, t * t);
+  };
+  // Next hairpin ahead of progress s: {name, distM}.
+  Summit.Track.prototype.nextHairpin = function (s) {
+    var best = null;
+    CFG.hairpins.forEach(function (hp) {
+      var ds = Summit.wrap01(hp.s - s);
+      if (ds < 0.004) ds += 1;
+      var d = ds * this.length;
+      if (!best || d < best.distM) best = { name: hp.name, distM: d };
+    }, this);
+    return best;
+  };
+  Summit.Track.prototype.sectorOf = function (s) {
+    for (var i = 0; i < CFG.sectors.length; i++) {
+      if (s >= CFG.sectors[i].from && s < CFG.sectors[i].to) return i;
+    }
+    return 2;
+  };
+})();

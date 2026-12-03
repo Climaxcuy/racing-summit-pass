@@ -2,121 +2,126 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Summit Pass — Mountain Time Trial</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 1280px; height: 720px; overflow: hidden; background: #1a1420; }
-  body { font-family: Arial, Helvetica, sans-serif; color: #fff; }
-  #game-canvas { position: absolute; left: 0; top: 0; width: 1280px; height: 720px; display: block; }
-  .panel { position: absolute; background: rgba(12,14,22,0.72); border: 1px solid rgba(255,255,255,0.18);
-    border-radius: 10px; padding: 10px 14px; }
-  .label { font-size: 13px; letter-spacing: 2px; color: #ffb02e; font-weight: bold; }
-  .big { font-size: 34px; font-weight: bold; line-height: 1.05; }
-  .mid { font-size: 22px; font-weight: bold; }
-  /* Top-left: lap + sector + splits */
-  #hud-left { left: 16px; top: 14px; width: 250px; }
-  #hud-left .row { display: flex; justify-content: space-between; margin-top: 4px; }
-  #hud-left .split { font-size: 17px; font-weight: bold; }
-  #hud-left .split b { color: #ffb02e; }
-  /* Top-center: title */
-  #hud-title { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); text-align: center;
-    background: transparent; border: none; padding: 0; }
-  #hud-title h1 { font-size: 34px; letter-spacing: 6px; text-shadow: 0 2px 8px rgba(0,0,0,0.7); }
-  #hud-title p { font-size: 14px; letter-spacing: 3px; color: #ffd98a; text-shadow: 0 2px 6px rgba(0,0,0,0.7); }
-  /* Top-right: time / best / ghost gap */
-  #hud-right { right: 16px; top: 14px; width: 290px; text-align: right; }
-  #hud-right .row { display: flex; justify-content: space-between; margin-top: 4px; }
-  #hud-gap { font-size: 30px; font-weight: bold; }
-  /* Brake cue + final lap banners */
-  #hud-brake { position: absolute; left: 50%; top: 96px; transform: translateX(-50%); background: #d21f2b;
-    border: 2px solid #fff; border-radius: 8px; padding: 8px 18px; font-size: 24px; font-weight: bold;
-    display: none; text-shadow: 0 1px 3px rgba(0,0,0,0.6); white-space: nowrap; }
-  #hud-final { position: absolute; left: 50%; top: 150px; transform: translateX(-50%); background: #ffb02e; color: #14161f;
-    border-radius: 8px; padding: 6px 20px; font-size: 26px; font-weight: bold; display: none;
-    letter-spacing: 3px; white-space: nowrap; }
-  #hud-count { position: absolute; left: 50%; top: 300px; transform: translate(-50%,-50%);
-    font-size: 120px; font-weight: bold; color: #ffb02e; text-shadow: 0 4px 18px rgba(0,0,0,0.8); }
-  /* Bottom-left: minimap */
-  #hud-map { left: 16px; bottom: 16px; padding: 8px; }
-  #hud-map .label { display: block; margin-bottom: 4px; }
-  #minimap { width: 220px; height: 150px; display: block; }
-  /* Bottom-right: speed */
-  #hud-speedbox { right: 16px; bottom: 16px; text-align: right; min-width: 230px; }
-  #hud-speed { font-size: 76px; font-weight: bold; line-height: 0.95; }
-  #hud-speedbox .unit { font-size: 22px; font-weight: bold; color: #ffb02e; }
-  #hud-speedbox .car { font-size: 15px; letter-spacing: 2px; color: #ffd98a; margin-top: 4px; }
-  /* Bottom-center: controls hint */
-  #hud-help { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); font-size: 14px; color: #e8e2d4;
-    text-shadow: 0 1px 4px rgba(0,0,0,0.8); white-space: nowrap; }
-  /* Speed streaks overlay (shown at high speed) */
-  #speedlines { position: absolute; inset: 0; pointer-events: none; display: none;
-    background: radial-gradient(ellipse at center, transparent 55%, rgba(255,255,255,0.14) 100%); }
-  /* Results overlay */
-  #results { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
-    width: 620px; background: rgba(12,14,22,0.88); border: 2px solid #ffb02e; border-radius: 14px;
-    padding: 24px 30px; display: none; text-align: center; }
-  #results h2 { font-size: 36px; letter-spacing: 4px; color: #ffb02e; }
-  #results .final-time { font-size: 58px; font-weight: bold; margin: 8px 0; }
-  #results table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 20px; }
-  #results td { padding: 5px 8px; border-bottom: 1px solid rgba(255,255,255,0.15); text-align: left; }
-  #results td:last-child { text-align: right; font-weight: bold; }
-  #results .foot { margin-top: 12px; font-size: 15px; color: #ffd98a; letter-spacing: 2px; }
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#241d3d;
+    font-family:Arial,Helvetica,sans-serif;color:#fff;}
+  #scene{position:fixed;inset:0;}
+  #scene canvas{display:block;}
+  .hud{position:fixed;z-index:5;pointer-events:none;}
+  .panel{background:rgba(8,12,26,.84);border:1px solid rgba(255,176,46,.35);border-radius:10px;
+    padding:10px 14px;box-shadow:0 2px 10px rgba(0,0,0,.45);}
+  .lbl{color:#ffb02e;font-size:12px;font-weight:700;letter-spacing:2px;}
+  .big{font-size:34px;font-weight:900;line-height:1.05;}
+  .row{display:flex;justify-content:space-between;gap:18px;font-size:16px;font-weight:700;}
+  .row .k{color:#ffb02e;font-size:12px;letter-spacing:1.5px;font-weight:700;}
+  #hud-tl{top:14px;left:14px;min-width:230px;}
+  #hud-tl .splits{margin-top:6px;font-size:15px;font-weight:700;color:#cfe0ff;}
+  #hud-tl .splits b{color:#ffb02e;}
+  #title{top:10px;left:50%;transform:translateX(-50%);text-align:center;}
+  #title h1{margin:0;font-size:48px;font-weight:900;letter-spacing:8px;line-height:1;
+    text-shadow:0 3px 0 #7a1d12,0 6px 14px rgba(0,0,0,.6);}
+  #title p{margin:4px 0 0;font-size:15px;font-weight:700;letter-spacing:4px;color:#ffd98a;}
+  #brake{top:118px;left:50%;transform:translateX(-50%);background:#c8102e;border:3px solid #fff;
+    border-radius:8px;padding:8px 22px;font-size:24px;font-weight:900;letter-spacing:1px;
+    box-shadow:0 4px 16px rgba(0,0,0,.55);white-space:nowrap;}
+  #hud-tr{top:14px;right:14px;min-width:250px;}
+  #hud-tr .row{font-size:17px;}
+  #hud-tr .row .v{font-size:19px;}
+  #hud-tr .gap{color:#7dff9a;}
+  #order{top:196px;right:14px;min-width:250px;}
+  #order h3{margin:0 0 6px;font-size:13px;letter-spacing:2px;color:#ffb02e;}
+  #order .orow{display:flex;justify-content:space-between;font-size:15px;font-weight:700;padding:2px 0;}
+  #order .orow.you{color:#ffd98a;}
+  #order .orow .nm{letter-spacing:1px;}
+  #minimap-wrap{bottom:14px;left:14px;}
+  #minimap-wrap .lbl{display:block;margin-bottom:4px;}
+  #minimap{background:rgba(8,12,26,.84);border:1px solid rgba(255,176,46,.35);border-radius:10px;}
+  #speed{bottom:14px;right:14px;text-align:right;min-width:270px;}
+  #speed .num{font-size:96px;font-weight:900;line-height:.9;color:#ffb02e;
+    text-shadow:0 3px 0 rgba(0,0,0,.5);}
+  #speed .unit{font-size:26px;font-weight:900;color:#fff;}
+  #speed .car{font-size:15px;font-weight:700;letter-spacing:2px;color:#cfe0ff;margin-top:4px;}
+  #controls{bottom:16px;left:50%;transform:translateX(-50%);font-size:13px;font-weight:700;
+    color:#e8e2ff;text-shadow:0 1px 3px #000;white-space:nowrap;}
+  #countdown{top:38%;left:50%;transform:translate(-50%,-50%);font-size:150px;font-weight:900;
+    color:#ffb02e;text-shadow:0 6px 0 #7a1d12,0 10px 30px rgba(0,0,0,.7);display:none;}
+  #finalbanner{top:164px;left:50%;transform:translateX(-50%);background:linear-gradient(90deg,#ffb02e,#ff7a1a);
+    color:#241200;border-radius:8px;padding:8px 22px;font-size:29px;font-weight:900;letter-spacing:3px;
+    box-shadow:0 4px 18px rgba(0,0,0,.6);display:none;white-space:nowrap;}
+  #results{top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;min-width:520px;display:none;}
+  #results h2{margin:0;font-size:44px;font-weight:900;letter-spacing:3px;color:#ffb02e;}
+  #results .sub{font-size:18px;font-weight:700;color:#cfe0ff;margin:6px 0 12px;letter-spacing:2px;}
+  #results .rrow{display:flex;justify-content:space-between;font-size:19px;font-weight:700;padding:5px 8px;}
+  #results .rrow .k{color:#ffb02e;letter-spacing:1px;}
+  #results .win{margin-top:10px;font-size:22px;font-weight:900;color:#7dff9a;letter-spacing:1px;}
+  #titlecard{top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;display:none;}
+  #titlecard h2{margin:0;font-size:56px;font-weight:900;letter-spacing:8px;}
+  #titlecard p{font-size:18px;font-weight:700;color:#ffd98a;letter-spacing:2px;}
+  #titlecard .go{margin-top:14px;font-size:20px;font-weight:900;background:#c8102e;border-radius:8px;
+    padding:10px 26px;display:inline-block;}
 </style>
 </head>
 <body>
-<canvas id="game-canvas" width="1280" height="720"></canvas>
-<div id="speedlines"></div>
+<div id="scene"></div>
 
-<div id="hud-left" class="panel">
-  <div class="label">SUMMIT PASS</div>
-  <div class="big" id="hud-lap">LAP 2/3</div>
-  <div class="mid" id="hud-sector">SEKTOR 2/3</div>
-  <div class="row"><span class="split">S1 <b id="hud-s1">38.11</b></span><span class="split">S2 <b id="hud-s2">LIVE</b></span><span class="split">S3 <b id="hud-s3">--.--</b></span></div>
+<div id="hud-tl" class="hud panel">
+  <div class="lbl">SUMMIT PASS</div>
+  <div class="big">LAP <span id="lap">2</span>/3</div>
+  <div style="font-size:16px;font-weight:700;">SEKTOR <span id="sector">2</span>/3 &nbsp;·&nbsp; <span id="sectorName">VALLEY CLIMB</span></div>
+  <div class="splits">S1 <b id="split1">38.11</b> &nbsp; S2 <b id="split2">LIVE</b> &nbsp; S3 <b id="split3">--.--</b></div>
 </div>
 
-<div id="hud-title">
+<div id="title" class="hud">
   <h1>SUMMIT PASS</h1>
   <p>MOUNTAIN TIME TRIAL &middot; 6 HAIRPINS TO THE TOP</p>
 </div>
 
-<div id="hud-right" class="panel">
-  <div class="row"><span class="label">TIME</span><span class="mid" id="hud-time">0:34.420</span></div>
-  <div class="row"><span class="label">BEST</span><span class="mid" id="hud-best">1:56.350</span></div>
-  <div class="row"><span class="label" id="hud-gap-label">GHOST GAP &mdash; AHEAD</span><span id="hud-gap">-0.42</span></div>
-  <div class="row"><span class="label">VS GHOST</span><span class="mid" id="hud-pos">P1 &middot; +0.42s</span></div>
+<div id="brake" class="hud">&#9888; BRAKE EARLY &mdash; <span id="brakeText">HAIRPIN 5 IN 132m</span></div>
+
+<div id="hud-tr" class="hud panel">
+  <div class="row"><span class="k">TIME</span><span class="v" id="time">0:42.82</span></div>
+  <div class="row"><span class="k">BEST</span><span class="v" id="best">1:56.350</span></div>
+  <div class="row"><span class="k">GHOST GAP</span><span class="v gap" id="ghostgap">&minus;0.42s</span></div>
+  <div class="row"><span class="k">VS GHOST</span><span class="v" id="vsghost">P1 &middot; +0.42s</span></div>
 </div>
 
-<div id="hud-brake"><span id="hud-brake-text">&#9888; BRAKE EARLY &mdash; HAIRPIN 3 IN 96m</span></div>
-<div id="hud-final">FINAL LAP</div>
-<div id="hud-count"></div>
+<div id="order" class="hud panel">
+  <h3>RUNNING ORDER &middot; GAP</h3>
+  <div class="orow you"><span class="nm">1 &nbsp;YOU &middot; SUMMIT GT</span><span>LEADER</span></div>
+  <div class="orow"><span class="nm">2 &nbsp;KESTREL &middot; GHOST</span><span id="gapGhost">+0.42s</span></div>
+  <div class="orow"><span class="nm">3 &nbsp;MARLOWE &middot; RIDGE GT</span><span id="gapMarlowe">+1.18s</span></div>
+  <div class="orow"><span class="nm">4 &nbsp;VEX &middot; PEAK S</span><span id="gapVex">+2.05s</span></div>
+</div>
 
-<div id="hud-map" class="panel">
-  <span class="label">MINIMAP &middot; VALLEY CLIMB</span>
+<div id="minimap-wrap" class="hud">
+  <span class="lbl">MINIMAP &middot; SUMMIT PASS</span>
   <canvas id="minimap" width="220" height="150"></canvas>
 </div>
 
-<div id="hud-speedbox" class="panel">
-  <div class="label">SPEED</div>
-  <div><span id="hud-speed">168</span> <span class="unit">km/h</span></div>
+<div id="speed" class="hud panel">
+  <div><span class="lbl">SPEED</span></div>
+  <div><span class="num" id="speedNum">171</span> <span class="unit">km/h</span></div>
   <div class="car">SUMMIT GT &middot; GHOST: BEST LAP</div>
 </div>
 
-<div id="hud-help">Arrows / WASD drive &middot; Down / S brake &middot; Space handbrake &middot; R restart &middot; drag mouse to steer</div>
-
-<div id="results">
+<div id="controls" class="hud">Arrows / WASD drive &middot; Down / S brake &middot; Space handbrake &middot; R restart &middot; drag mouse to steer</div>
+<div id="countdown" class="hud">3</div>
+<div id="finalbanner" class="hud">FINAL LAP &middot; SUMMIT FINISH AHEAD</div>
+<div id="results" class="hud panel">
   <h2>SUMMIT CONQUERED</h2>
-  <div class="final-time" id="res-time">1:55.110</div>
-  <div class="mid">BEST LAP <span id="res-best">1:56.350</span> &nbsp;&middot;&nbsp; GAP <span id="res-gap">-1.24</span></div>
-  <table>
-    <tr><td>SEKTOR 1</td><td id="res-s1">38.11</td></tr>
-    <tr><td>SEKTOR 2</td><td id="res-s2">41.23</td></tr>
-    <tr><td>SEKTOR 3</td><td id="res-s3">36.13</td></tr>
-    <tr><td>LAP 1</td><td id="res-lap1">0:38.110</td></tr>
-    <tr><td>LAP 2</td><td id="res-lap2">0:41.230</td></tr>
-    <tr><td>LAP 3</td><td id="res-lap3">0:36.130</td></tr>
-  </table>
-  <div class="foot">SUMMIT PASS &middot; 6 HAIRPINS &middot; GHOST BEATEN</div>
+  <div class="sub">MOUNTAIN TIME TRIAL &middot; 3 LAPS &middot; 6 HAIRPINS</div>
+  <div class="rrow"><span class="k">TOTAL TIME</span><span id="resTotal">1:54.210</span></div>
+  <div class="rrow"><span class="k">BEST LAP</span><span>1:54.210 &middot; NEW RECORD</span></div>
+  <div class="rrow"><span class="k">BEST SECTOR</span><span>S2 &middot; 36.94</span></div>
+  <div class="rrow"><span class="k">VS GHOST</span><span>P1 &middot; BEAT BY 2.14s</span></div>
+  <div class="win">&#9733; YOU BEAT THE GHOST &middot; PRESS R TO RUN IT AGAIN</div>
+</div>
+<div id="titlecard" class="hud">
+  <h2>SUMMIT PASS</h2>
+  <p>MOUNTAIN TIME TRIAL &middot; BEAT YOUR GHOST TO THE TOP</p>
+  <div class="go">PRESS SPACE OR CLICK TO RACE</div>
 </div>
 
 <script src="vendor/three.min.js"></script>
@@ -124,9 +129,11 @@
 <script src="src/track.js"></script>
 <script src="src/car.js"></script>
 <script src="src/input.js"></script>
+<script src="src/physics.js"></script>
 <script src="src/render.js"></script>
-<script src="src/shots.js"></script>
+<script src="src/hud.js"></script>
 <script src="src/audio.js"></script>
+<script src="src/shots.js"></script>
 <script src="src/main.js"></script>
 </body>
 </html>
